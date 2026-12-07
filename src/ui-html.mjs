@@ -254,6 +254,39 @@ export function renderConsoleHtml({ authEnabled = false } = {}) {
     background: #0f172a; color: #f8fafc; padding: 10px 14px; border-radius: 10px;
     font-size: 13px; box-shadow: var(--shadow-lg); border: 1px solid rgba(148,163,184,0.3); max-width: 400px;
   }
+  .sel-cb {
+    width: 15px; height: 15px; accent-color: var(--primary); cursor: pointer; flex-shrink: 0; margin: 2px 0 0;
+  }
+  .sel-row { transition: background 0.12s; }
+  .sel-row.selected, table.data tr.selected td { background: var(--primary-soft) !important; }
+  .sel-dock {
+    position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 110;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: center;
+    padding: 9px 14px; border-radius: 999px;
+    background: #0f172a; color: #f8fafc;
+    border: 1px solid rgba(148, 163, 184, 0.35); box-shadow: var(--shadow-lg);
+    max-width: min(94vw, 720px);
+  }
+  .sel-dock button {
+    background: rgba(255,255,255,0.1); color: #f8fafc; border-color: rgba(255,255,255,0.2);
+  }
+  .sel-dock button:hover { background: rgba(255,255,255,0.2); border-color: rgba(255,255,255,0.4); }
+  .sel-dock button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+  .sel-dock button.primary:hover { background: #1d4ed8; }
+  textarea.prompt-box {
+    width: 100%; min-height: 240px; resize: vertical;
+    background: var(--code-bg); color: var(--code-fg);
+    border: 1px solid var(--border-strong); border-radius: 9px;
+    padding: 12px; font: 12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  .sel-chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
+    border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border);
+    font-size: 12px; max-width: 100%;
+  }
+  .sel-chip button { padding: 0 3px; border: none; background: transparent; font-size: 12px; color: var(--muted); }
+  .sel-chip button:hover { color: var(--red); background: transparent; }
+  body.has-selection { padding-bottom: 84px; }
 </style>
 </head>
 <body>
@@ -280,6 +313,7 @@ export function renderConsoleHtml({ authEnabled = false } = {}) {
   <main id="view"></main>
 </div>
 
+<div id="selection-dock"></div>
 <div id="modal-root"></div>
 <div id="toast-root"></div>
 
@@ -295,8 +329,11 @@ const state = {
   loading: false,
   modal: null,
   toast: null,
+  selected: new Map(),
+  aiCustomNote: "",
 };
 
+const itemCatalog = new Map();
 let toastTimer = null;
 let jobPollTimer = null;
 
@@ -309,6 +346,87 @@ function showToast(msg) {
   document.getElementById("toast-root").innerHTML = msg ? '<div class="toast">' + esc(msg) + '</div>' : "";
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { state.toast = null; document.getElementById("toast-root").innerHTML = ""; }, 3200);
+}
+
+// Works over both HTTPS/localhost AND plain LAN HTTP (where navigator.clipboard is unavailable).
+async function copyTextSafe(text) {
+  const str = String(text ?? "");
+  if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(str);
+      return true;
+    } catch {}
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = str;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+
+function regItem(key, item) {
+  itemCatalog.set(key, { key, ...item });
+  if (state.selected.has(key)) state.selected.set(key, { key, ...item });
+  return key;
+}
+
+function renderCb(key) {
+  const checked = state.selected.has(key) ? " checked" : "";
+  return '<input type="checkbox" class="sel-cb" data-sel-key="' + esc(key) + '"' + checked + ' title="勾选后可复制给 AI 处理" />';
+}
+
+function buildAiPrompt(items, customNote, host) {
+  const hostName = host?.name || "devbox";
+  const hostIp = host?.publicHost ? "，" + host.publicHost : "";
+  const lines = [];
+  lines.push("请帮我排查并处理以下从 host-doctor（宿主机 \`" + hostName + "\`" + hostIp + "）选中的 " + items.length + " 项内容：");
+  if (customNote && customNote.trim()) {
+    lines.push("补充要求：" + customNote.trim());
+  }
+  lines.push("");
+  items.forEach((item, idx) => {
+    lines.push((idx + 1) + ". " + item.header);
+    for (const d of (item.details || [])) {
+      if (d) lines.push("   - " + d);
+    }
+    lines.push("");
+  });
+  lines.push("处理要求：");
+  lines.push("- 先核实每项当前真实状态与根因再动手；涉及停服、删除或不可逆变更前先说明影响，废弃 systemd 服务优先用 host-doctor 移入回收站。");
+  lines.push("- 可运行 \`host-doctor check --json\` 自查最新实时状态；配置位于 \`~/.config/host-doctor/\`，状态与报告位于 \`~/.local/state/host-doctor/\`。");
+  return lines.join("\\n");
+}
+
+function renderSelectionDock() {
+  const dock = document.getElementById("selection-dock");
+  const count = state.selected.size;
+  document.body.classList.toggle("has-selection", count > 0);
+  if (count === 0) {
+    dock.innerHTML = "";
+    return;
+  }
+  const countsByKind = {};
+  for (const item of state.selected.values()) {
+    countsByKind[item.kind] = (countsByKind[item.kind] || 0) + 1;
+  }
+  const breakdown = Object.entries(countsByKind).map(([k, n]) => n + " " + k).join(" · ");
+  dock.innerHTML =
+    '<span style="font-weight:650;font-size:13px">已选 ' + count + ' 项</span>' +
+    '<span style="font-size:12px;color:#94a3b8">' + esc(breakdown) + '</span>' +
+    '<button class="sm primary" data-act="copy-ai-selected">📋 复制给 AI</button>' +
+    '<button class="sm" data-act="open-ai-preview">预览 / 加说明</button>' +
+    '<button class="sm" data-act="clear-selection">清空</button>';
 }
 
 async function api(url, opts = {}) {
@@ -472,23 +590,42 @@ function renderOverview() {
       <div style="display:flex;flex-direction:column;gap:14px">
         <div class="card">
           <div class="card-title">
-            <h3>异常与待办</h3>
+            <div style="display:flex;align-items:center;gap:8px">
+              <h3>异常与待办</h3>
+              \${issues.length ? '<button class="xs ghost" data-act="select-group" data-group="overview-issues">全选异常</button>' : ""}
+            </div>
             \${statusTag(snap.status)}
           </div>
           \${issues.length === 0
             ? '<div style="padding:10px 0;color:var(--green);font-weight:600">✓ 当前无异常项，0-Token 巡检全部通过。</div>'
-            : issues.map((iss) => \`
-              <div style="padding:10px 0;border-top:1px solid var(--border);display:flex;justify-content:space-between;gap:10px;align-items:flex-start">
-                <div>
-                  <div style="display:flex;gap:6px;align-items:center;margin-bottom:3px">
-                    \${statusTag(iss.severity)}
-                    <span class="small muted">\${esc(iss.category)}</span>
+            : issues.map((iss, idx) => {
+                const key = regItem("issue:" + iss.pluginId + ":" + idx + ":" + iss.title, {
+                  kind: "异常",
+                  group: "overview-issues",
+                  header: "[异常 · " + (iss.category || iss.pluginName) + "] " + iss.title,
+                  details: [
+                    "严重级别：" + iss.severity,
+                    "来源插件：" + iss.pluginName + " (" + iss.pluginId + ")",
+                    iss.detail ? "详情：" + iss.detail : "",
+                  ].filter(Boolean),
+                });
+                const selCls = state.selected.has(key) ? " selected" : "";
+                return \`
+              <div class="sel-row\${selCls}" style="padding:10px 6px;margin:0 -6px;border-radius:8px;border-top:1px solid var(--border);display:flex;justify-content:space-between;gap:10px;align-items:flex-start">
+                <div style="display:flex;gap:9px;align-items:flex-start;min-width:0">
+                  \${renderCb(key)}
+                  <div style="min-width:0">
+                    <div style="display:flex;gap:6px;align-items:center;margin-bottom:3px">
+                      \${statusTag(iss.severity)}
+                      <span class="small muted">\${esc(iss.category)}</span>
+                    </div>
+                    <div style="font-weight:600;font-size:13.5px">\${esc(iss.title)}</div>
+                    \${iss.detail ? '<div class="small muted">' + esc(iss.detail) + '</div>' : ""}
                   </div>
-                  <div style="font-weight:600;font-size:13.5px">\${esc(iss.title)}</div>
-                  \${iss.detail ? '<div class="small muted">' + esc(iss.detail) + '</div>' : ""}
                 </div>
                 <button class="xs" data-act="tab" data-val="\${iss.pluginId === "services" ? "services" : iss.pluginId === "schedules" ? "schedules" : "plugins"}">去处理</button>
-              </div>\`).join("")
+              </div>\`;
+              }).join("")
           }
         </div>
 
@@ -622,28 +759,71 @@ function renderReports() {
 
           \${current.aiFindings?.length ? \`
             <div style="padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:var(--surface-2);margin-bottom:14px">
-              <div class="small muted" style="font-weight:600;margin-bottom:8px">AI 语义检查结论</div>
-              \${current.aiFindings.map((f) => \`
-                <div style="display:flex;gap:10px;align-items:flex-start;padding:7px 0;border-top:1px solid var(--border);font-size:13px">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+                <span class="small muted" style="font-weight:600">AI 语义检查结论</span>
+                <button class="xs ghost" data-act="select-group" data-group="report-ai">全选</button>
+              </div>
+              \${current.aiFindings.map((f, idx) => {
+                const key = regItem("rep-ai:" + current.id + ":" + idx, {
+                  kind: "AI结论",
+                  group: "report-ai",
+                  header: "[AI体检 · " + (f.plugin || f.pluginId) + " · " + f.status + "] " + f.text,
+                  details: ["报告日期：" + current.date + (current.time ? " " + current.time : "")],
+                });
+                const selCls = state.selected.has(key) ? " selected" : "";
+                return \`
+                <div class="sel-row\${selCls}" style="display:flex;gap:9px;align-items:flex-start;padding:7px 6px;margin:0 -6px;border-radius:7px;border-top:1px solid var(--border);font-size:13px">
+                  \${renderCb(key)}
                   \${statusTag(f.status)}
                   <div><strong>\${esc(f.plugin || f.pluginId)}</strong>：\${esc(f.text)}</div>
-                </div>\`).join("")}
+                </div>\`;
+              }).join("")}
             </div>\` : ""}
 
           \${current.issues?.length ? \`
             <div style="padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:var(--surface-2);margin-bottom:14px">
-              <div class="small muted" style="font-weight:600;margin-bottom:8px">记录到的异常与需关注 (\${current.issues.length})</div>
-              \${current.issues.map((i) => \`
-                <div style="display:flex;gap:10px;align-items:flex-start;padding:7px 0;border-top:1px solid var(--border);font-size:13px">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+                <span class="small muted" style="font-weight:600">记录到的异常与需关注 (\${current.issues.length})</span>
+                <button class="xs ghost" data-act="select-group" data-group="report-issues">全选</button>
+              </div>
+              \${current.issues.map((i, idx) => {
+                const key = regItem("rep-iss:" + current.id + ":" + idx, {
+                  kind: "报告异常",
+                  group: "report-issues",
+                  header: "[报告异常 · " + (i.category || "体检") + "] " + i.title,
+                  details: [
+                    "报告日期：" + current.date,
+                    i.detail ? "详情：" + i.detail : "",
+                  ].filter(Boolean),
+                });
+                const selCls = state.selected.has(key) ? " selected" : "";
+                return \`
+                <div class="sel-row\${selCls}" style="display:flex;gap:9px;align-items:flex-start;padding:7px 6px;margin:0 -6px;border-radius:7px;border-top:1px solid var(--border);font-size:13px">
+                  \${renderCb(key)}
                   \${statusTag(i.severity)}
                   <div><strong>\${esc(i.category ? i.category + " · " : "")}\${esc(i.title)}</strong>\${i.detail ? "：" + esc(i.detail) : ""}</div>
-                </div>\`).join("")}
+                </div>\`;
+              }).join("")}
             </div>\` : ""}
 
           \${current.suggestions?.length ? \`
             <div style="padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:var(--surface-2)">
-              <div class="small muted" style="font-weight:600;margin-bottom:6px">优化与清单建议</div>
-              <ul style="margin:0;padding-left:18px;font-size:13px">\${current.suggestions.map(s => '<li>' + esc(s) + '</li>').join("")}</ul>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+                <span class="small muted" style="font-weight:600">优化与清单建议</span>
+                <button class="xs ghost" data-act="select-group" data-group="report-sugs">全选</button>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:4px">
+                \${current.suggestions.map((s, idx) => {
+                  const key = regItem("rep-sug:" + current.id + ":" + idx, {
+                    kind: "建议",
+                    group: "report-sugs",
+                    header: "[体检建议 · " + current.date + "] " + s,
+                    details: [],
+                  });
+                  const selCls = state.selected.has(key) ? " selected" : "";
+                  return '<div class="sel-row' + selCls + '" style="display:flex;gap:9px;align-items:flex-start;padding:5px 6px;margin:0 -6px;border-radius:7px;font-size:13px">' + renderCb(key) + '<span>' + esc(s) + '</span></div>';
+                }).join("")}
+              </div>
             </div>\` : ""}
         \`}
       </div>
@@ -704,11 +884,29 @@ function renderServices() {
         <div class="table-wrap">
           <table class="data">
             <thead>
-              <tr><th>服务 / 进程</th><th>状态</th><th>监听地址</th><th>暴露方式</th><th>说明</th><th style="text-align:right">操作</th></tr>
+              <tr><th style="width:28px"><input type="checkbox" class="sel-cb" data-select-all="services-list" title="全选当前列表" /></th><th>服务 / 进程</th><th>状态</th><th>监听地址</th><th>暴露方式</th><th>说明</th><th style="text-align:right">操作</th></tr>
             </thead>
             <tbody>
-              \${visible.map((s) => \`
-                <tr class="\${s.status === "error" ? "err-row" : s.exposure === "exposed-risk" ? "risk-row" : ""}">
+              \${visible.map((s) => {
+                const key = regItem("svc:" + s.id, {
+                  kind: "服务",
+                  group: "services-list",
+                  header: "[服务 · " + s.kind + " · " + s.status + "] " + s.name,
+                  details: [
+                    "监听：" + s.listen + " (" + s.exposure + ")",
+                    "运行状态：" + s.uptime + (s.protected ? " · 核心保护" : ""),
+                    s.filePath ? "单元文件：" + s.filePath : "",
+                    s.pid ? "PID：" + s.pid : "",
+                    s.note ? "说明：" + s.note : "",
+                  ].filter(Boolean),
+                });
+                const cls = [
+                  s.status === "error" ? "err-row" : s.exposure === "exposed-risk" ? "risk-row" : "",
+                  state.selected.has(key) ? "selected" : "",
+                ].filter(Boolean).join(" ");
+                return \`
+                <tr class="\${cls}">
+                  <td>\${renderCb(key)}</td>
                   <td>
                     <div style="font-weight:600" class="mono">\${esc(s.name)}</div>
                     <div class="small muted">\${esc(s.kind)} · \${esc(s.uptime)}</div>
@@ -733,7 +931,8 @@ function renderServices() {
                           : ""}
                       \`}
                   </td>
-                </tr>\`).join("") || '<tr><td colspan="6" class="muted" style="text-align:center;padding:24px">无匹配服务</td></tr>'}
+                </tr>\`;
+              }).join("") || '<tr><td colspan="7" class="muted" style="text-align:center;padding:24px">无匹配服务</td></tr>'}
             </tbody>
           </table>
         </div>
@@ -778,10 +977,25 @@ function renderSchedules() {
       </div>
       <div class="table-wrap">
         <table class="data">
-          <thead><tr><th>任务名称</th><th>来源</th><th>执行周期</th><th>状态</th><th>上次 / 下次</th><th>摘要</th><th style="text-align:right">入口</th></tr></thead>
+          <thead><tr><th style="width:28px"><input type="checkbox" class="sel-cb" data-select-all="schedules-list" title="全选当前列表" /></th><th>任务名称</th><th>来源</th><th>执行周期</th><th>状态</th><th>上次 / 下次</th><th>摘要</th><th style="text-align:right">入口</th></tr></thead>
           <tbody>
-            \${items.map((t) => \`
-              <tr class="\${t.status === "error" ? "err-row" : ""}">
+            \${items.map((t) => {
+              const key = regItem("sched:" + t.id, {
+                kind: "定时任务",
+                group: "schedules-list",
+                header: "[定时任务 · " + t.sourceLabel + " · " + t.status + "] " + t.name,
+                details: [
+                  "标识：" + t.id,
+                  "周期：" + t.cadenceHuman + (t.schedule ? " (" + t.schedule + ")" : ""),
+                  "上次 / 下次：" + t.lastRun + " / " + t.nextRun,
+                  t.summary ? "摘要：" + t.summary : "",
+                  t.url ? "链接：" + t.url : "",
+                ].filter(Boolean),
+              });
+              const cls = [t.status === "error" ? "err-row" : "", state.selected.has(key) ? "selected" : ""].filter(Boolean).join(" ");
+              return \`
+              <tr class="\${cls}">
+                <td>\${renderCb(key)}</td>
                 <td style="font-weight:600">\${esc(t.name)}</td>
                 <td><span class="tag \${srcColor(t.source)}">\${esc(t.sourceLabel)}</span></td>
                 <td class="small">\${esc(t.cadenceHuman)}</td>
@@ -791,7 +1005,8 @@ function renderSchedules() {
                 <td style="text-align:right;white-space:nowrap">
                   \${t.url ? '<a class="btn xs" href="' + esc(t.url) + '" target="_blank" rel="noopener">详情 ↗</a>' : '<span class="small muted">—</span>'}
                 </td>
-              </tr>\`).join("") || '<tr><td colspan="7" class="muted" style="text-align:center;padding:24px">当前无定时任务</td></tr>'}
+              </tr>\`;
+            }).join("") || '<tr><td colspan="8" class="muted" style="text-align:center;padding:24px">当前无定时任务</td></tr>'}
           </tbody>
         </table>
       </div>
@@ -813,10 +1028,24 @@ function renderProxies() {
       </div>
       <div class="table-wrap">
         <table class="data">
-          <thead><tr><th>名称</th><th>模式</th><th>访问地址</th><th>本地目标</th><th>有效期</th><th>启用</th><th style="text-align:right">操作</th></tr></thead>
+          <thead><tr><th style="width:28px"><input type="checkbox" class="sel-cb" data-select-all="routes-list" title="全选当前列表" /></th><th>名称</th><th>模式</th><th>访问地址</th><th>本地目标</th><th>有效期</th><th>启用</th><th style="text-align:right">操作</th></tr></thead>
           <tbody>
-            \${routes.map((r) => \`
-              <tr>
+            \${routes.map((r) => {
+              const key = regItem("route:" + r.id, {
+                kind: "代理",
+                group: "routes-list",
+                header: "[内网代理 · " + r.mode + "] " + r.name + " (" + r.id + ")",
+                details: [
+                  "访问地址：" + r.publicUrl,
+                  "目标：" + (r.upstream || r.url || "—"),
+                  "状态：" + (r.enabled ? "已启用" : "已关闭") + " · " + fmtTtl(r),
+                  r.runtime?.error ? "监听错误：" + r.runtime.error : "",
+                  r.note ? "说明：" + r.note : "",
+                ].filter(Boolean),
+              });
+              return \`
+              <tr class="\${state.selected.has(key) ? "selected" : ""}">
+                <td>\${renderCb(key)}</td>
                 <td>
                   <div style="font-weight:600">\${esc(r.name)}</div>
                   \${r.note ? '<div class="small muted">' + esc(r.note) + '</div>' : ""}
@@ -831,7 +1060,8 @@ function renderProxies() {
                   <button class="xs" data-act="copy-text" data-text="\${esc(r.publicUrl)}">复制</button>
                   \${!r.builtin ? '<button class="xs danger" data-act="delete-route" data-id="' + esc(r.id) + '">移除</button>' : ""}
                 </td>
-              </tr>\`).join("") || '<tr><td colspan="7" class="muted" style="text-align:center;padding:24px">暂无路由，点右上角「+ 暴露本地端口」即可添加</td></tr>'}
+              </tr>\`;
+            }).join("") || '<tr><td colspan="8" class="muted" style="text-align:center;padding:24px">暂无路由，点右上角「+ 暴露本地端口」即可添加</td></tr>'}
           </tbody>
         </table>
       </div>
@@ -876,10 +1106,21 @@ function renderPlugins() {
         </div>
         <div class="table-wrap">
           <table class="data">
-            <thead><tr><th>插件</th><th>层级</th><th>模式</th><th>状态</th><th>最新摘要</th><th>启用</th><th style="text-align:right">操作</th></tr></thead>
+            <thead><tr><th style="width:28px"><input type="checkbox" class="sel-cb" data-select-all="plugins-list" title="全选当前列表" /></th><th>插件</th><th>层级</th><th>模式</th><th>状态</th><th>最新摘要</th><th>启用</th><th style="text-align:right">操作</th></tr></thead>
             <tbody>
-              \${plugins.map((p) => \`
-                <tr style="opacity:\${p.enabled ? 1 : 0.55}">
+              \${plugins.map((p) => {
+                const key = regItem("plugin:" + p.pluginId, {
+                  kind: "插件",
+                  group: "plugins-list",
+                  header: "[插件 · " + (p.kind === "ai" ? "AI语义" : "0-Token") + " · " + p.status + "] " + p.name + " (" + p.pluginId + ")",
+                  details: [
+                    "摘要：" + p.summary,
+                    p.description ? "说明：" + p.description : "",
+                  ].filter(Boolean),
+                });
+                return \`
+                <tr class="\${state.selected.has(key) ? "selected" : ""}" style="opacity:\${p.enabled ? 1 : 0.55}">
+                  <td>\${renderCb(key)}</td>
                   <td>
                     <div style="font-weight:600">\${esc(p.name)}</div>
                     <div class="small muted">\${esc(p.description || "")}</div>
@@ -894,7 +1135,8 @@ function renderPlugins() {
                       ? '<button class="xs" data-act="run-ai-one" data-id="' + esc(p.pluginId) + '">手动 AI 复查</button>'
                       : '<button class="xs" data-act="refresh">刷新</button>'}
                   </td>
-                </tr>\`).join("")}
+                </tr>\`;
+              }).join("")}
             </tbody>
           </table>
         </div>
@@ -968,6 +1210,48 @@ function renderModal() {
           <pre class="log-box">\${esc(state.modal.content || "加载中...")}</pre>
         </div>
       </div>\`;
+  } else if (state.modal.type === "ai-preview") {
+    const items = Array.from(state.selected.values());
+    const promptText = buildAiPrompt(items, state.aiCustomNote, state.data?.host);
+    const presets = ["逐项核实根因并直接修复", "确认无用就归档或停用清理", "先只读排查分析，暂不改动"];
+    root.innerHTML = \`
+      <div class="modal-backdrop" data-act="close-modal">
+        <div class="modal-box" style="width:min(94vw,760px)" onclick="event.stopPropagation()">
+          <div class="card-title">
+            <div>
+              <h3>复制给 AI 处理（已选 \${items.length} 项）</h3>
+              <div class="small muted">可直接粘贴发给任意编码 Agent，包含宿主机定位与结构化明细</div>
+            </div>
+            <button class="ghost sm" data-act="close-modal">✕</button>
+          </div>
+
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px">
+            \${items.map((it) =>
+              '<span class="sel-chip"><span>' + esc(it.header.slice(0, 48)) + (it.header.length > 48 ? "…" : "") + '</span><button type="button" data-act="remove-sel" data-key="' + esc(it.key) + '" title="移除">✕</button></span>'
+            ).join("")}
+          </div>
+
+          <div style="margin-bottom:10px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:5px">
+              <span class="small muted">附加指令（可选）</span>
+              <div class="pills">
+                \${presets.map((p) => '<button type="button" class="xs" data-act="ai-note-preset" data-val="' + esc(p) + '">' + esc(p) + '</button>').join("")}
+              </div>
+            </div>
+            <input type="text" id="ai-custom-note" style="width:100%" value="\${esc(state.aiCustomNote)}" placeholder="例如：帮我确认哪些服务已经废弃并安全归档" />
+          </div>
+
+          <textarea id="ai-prompt-textarea" class="prompt-box">\${esc(promptText)}</textarea>
+
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap">
+            <button type="button" class="sm danger" data-act="clear-selection">清空已选</button>
+            <div style="display:flex;gap:8px">
+              <button type="button" data-act="close-modal">关闭</button>
+              <button type="button" class="primary" data-act="copy-ai-from-modal">📋 复制全部文本</button>
+            </div>
+          </div>
+        </div>
+      </div>\`;
   }
 }
 
@@ -976,6 +1260,7 @@ function render() {
   document.getElementById("btn-theme").textContent = state.theme === "dark" ? "☀️" : "🌙";
   if (!state.data) return;
 
+  itemCatalog.clear();
   const h = state.data.host;
   document.getElementById("hdr-title").textContent = "host-doctor · " + h.name;
   document.getElementById("hdr-sub").textContent = h.publicHost + ":" + h.port + " · 上次 0-Token 刷新 " + fmtIsoShort(state.data.snapshot.checkedAt);
@@ -990,6 +1275,15 @@ function render() {
   else if (state.tab === "schedules") view.innerHTML = renderSchedules();
   else if (state.tab === "proxies") view.innerHTML = renderProxies();
   else if (state.tab === "plugins") view.innerHTML = renderPlugins();
+
+  // Sync select-all header checkboxes
+  document.querySelectorAll("[data-select-all]").forEach((cb) => {
+    const grp = cb.dataset.selectAll;
+    const grpItems = Array.from(itemCatalog.values()).filter((it) => it.group === grp);
+    cb.checked = grpItems.length > 0 && grpItems.every((it) => state.selected.has(it.key));
+  });
+
+  renderSelectionDock();
   renderModal();
 }
 
@@ -1093,11 +1387,93 @@ document.addEventListener("click", async (ev) => {
       state.modal.content = res.content;
       renderModal();
     } else if (act === "copy-text") {
-      navigator.clipboard?.writeText(btn.dataset.text || "").catch(() => {});
-      showToast("已复制: " + btn.dataset.text);
+      const ok = await copyTextSafe(btn.dataset.text || "");
+      showToast(ok ? "已复制: " + btn.dataset.text : "复制失败，请手动复制");
+    } else if (act === "copy-ai-selected") {
+      const items = Array.from(state.selected.values());
+      if (items.length === 0) return;
+      const text = buildAiPrompt(items, state.aiCustomNote, state.data?.host);
+      const ok = await copyTextSafe(text);
+      if (ok) {
+        showToast("✓ 已复制 " + items.length + " 项为 AI 处理指令，可直接粘贴发给 AI");
+      } else {
+        state.modal = { type: "ai-preview" };
+        renderModal();
+        const ta = document.getElementById("ai-prompt-textarea");
+        if (ta) { ta.focus(); ta.select(); }
+        showToast("当前浏览器拦截自动剪贴板，已为你选中文本，按 ⌘C 复制");
+      }
+    } else if (act === "open-ai-preview") {
+      if (state.selected.size === 0) return;
+      state.modal = { type: "ai-preview" };
+      renderModal();
+    } else if (act === "copy-ai-from-modal") {
+      const ta = document.getElementById("ai-prompt-textarea");
+      const text = ta ? ta.value : buildAiPrompt(Array.from(state.selected.values()), state.aiCustomNote, state.data?.host);
+      const ok = await copyTextSafe(text);
+      if (ok) {
+        state.modal = null;
+        renderModal();
+        showToast("✓ 已复制给 AI，可直接粘贴发送");
+      } else if (ta) {
+        ta.focus();
+        ta.select();
+        showToast("已全选文本，请按 ⌘C / Ctrl+C 复制");
+      }
+    } else if (act === "clear-selection") {
+      state.selected.clear();
+      if (state.modal?.type === "ai-preview") state.modal = null;
+      render();
+    } else if (act === "remove-sel") {
+      state.selected.delete(btn.dataset.key);
+      if (state.selected.size === 0 && state.modal?.type === "ai-preview") state.modal = null;
+      render();
+    } else if (act === "ai-note-preset") {
+      state.aiCustomNote = btn.dataset.val || "";
+      renderModal();
+    } else if (act === "select-group") {
+      const grp = btn.dataset.group;
+      const grpItems = Array.from(itemCatalog.values()).filter((it) => it.group === grp);
+      const allSelected = grpItems.length > 0 && grpItems.every((it) => state.selected.has(it.key));
+      for (const it of grpItems) {
+        if (allSelected) state.selected.delete(it.key);
+        else state.selected.set(it.key, it);
+      }
+      render();
     }
   } catch (err) {
     showToast("操作失败: " + err.message);
+  }
+});
+
+document.addEventListener("change", (ev) => {
+  const selKey = ev.target?.dataset?.selKey;
+  if (selKey) {
+    if (ev.target.checked) {
+      const item = itemCatalog.get(selKey);
+      if (item) state.selected.set(selKey, item);
+    } else {
+      state.selected.delete(selKey);
+    }
+    render();
+    return;
+  }
+  const selAllGrp = ev.target?.dataset?.selectAll;
+  if (selAllGrp) {
+    const grpItems = Array.from(itemCatalog.values()).filter((it) => it.group === selAllGrp);
+    for (const it of grpItems) {
+      if (ev.target.checked) state.selected.set(it.key, it);
+      else state.selected.delete(it.key);
+    }
+    render();
+  }
+});
+
+document.addEventListener("input", (ev) => {
+  if (ev.target?.id === "ai-custom-note") {
+    state.aiCustomNote = ev.target.value;
+    const ta = document.getElementById("ai-prompt-textarea");
+    if (ta) ta.value = buildAiPrompt(Array.from(state.selected.values()), state.aiCustomNote, state.data?.host);
   }
 });
 
