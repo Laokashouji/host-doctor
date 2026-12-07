@@ -193,6 +193,22 @@ async function isBinaryPresent(bin) {
   return res.ok && res.stdout.trim().length > 0;
 }
 
+function formatCliError(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return "命令执行失败";
+  try {
+    const start = text.indexOf("{");
+    if (start >= 0) {
+      const parsed = JSON.parse(text.slice(start));
+      const msg = parsed?.error?.message || parsed?.message || parsed?.error;
+      if (typeof msg === "string" && msg.trim()) {
+        return msg.trim().replace(/\s+/g, " ").slice(0, 220);
+      }
+    }
+  } catch {}
+  return text.split("\n").map((l) => l.trim()).filter(Boolean).slice(0, 2).join(" | ").slice(0, 220);
+}
+
 async function collectPaseoSource(config) {
   const setting = config.schedules?.paseo?.enabled ?? "auto";
   if (setting === false) return { available: false, items: [] };
@@ -203,7 +219,7 @@ async function collectPaseoSource(config) {
   if (!res.ok) {
     return {
       available: true,
-      error: `paseo schedule ls 失败: ${res.stderr.slice(0, 140)}`,
+      error: `paseo schedule ls 失败: ${formatCliError(res.stderr || res.stdout)}`,
       items: [],
     };
   }

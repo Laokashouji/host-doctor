@@ -100,7 +100,9 @@ export function renderConsoleHtml({ authEnabled = false } = {}) {
     padding: 6px 12px; border-radius: 8px; font-size: 13px; font-weight: 500;
     cursor: pointer; display: inline-flex; align-items: center; gap: 6px; font-family: inherit;
     transition: background 0.12s, border-color 0.12s, opacity 0.12s; text-decoration: none;
+    white-space: nowrap; flex-shrink: 0;
   }
+  .wrap-text { word-break: break-word; overflow-wrap: anywhere; }
   button:hover:not(:disabled), .btn:hover { background: var(--surface-2); border-color: var(--primary); text-decoration: none; }
   button:disabled { opacity: 0.48; cursor: not-allowed; }
   button.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
@@ -301,7 +303,7 @@ export function renderConsoleHtml({ authEnabled = false } = {}) {
     </div>
     <div class="toolbar">
       <button class="sm" id="btn-refresh">刷新检查</button>
-      <button class="sm primary" id="btn-new-proxy">+ 暴露端口</button>
+      <button class="sm primary" data-act="copy-ai-add-route">🤖 让 AI 添加入口</button>
       <button class="sm" id="btn-sys-log">系统日志</button>
       <button class="sm" id="btn-theme">🌙</button>
       ${authEnabled ? `<button class="sm ghost" id="btn-logout">退出</button>` : ""}
@@ -406,6 +408,23 @@ function buildAiPrompt(items, customNote, host) {
   lines.push("- 先核实每项当前真实状态与根因再动手；涉及停服、删除或不可逆变更前先说明影响，废弃 systemd 服务优先用 host-doctor 移入回收站。");
   lines.push("- 可运行 \`host-doctor check --json\` 自查最新实时状态；配置位于 \`~/.config/host-doctor/\`，状态与报告位于 \`~/.local/state/host-doctor/\`。");
   return lines.join("\\n");
+}
+
+function buildAiAddRoutePrompt(host, prefill) {
+  const hostName = host?.name || "devbox";
+  const hostAddr = (host?.publicHost || "127.0.0.1") + ":" + (host?.port || 4700);
+  const targetLine = prefill?.port
+    ? "我要接入的本机服务是：" + (prefill.name || "本地服务") + "（监听 \`127.0.0.1:" + prefill.port + "\`）。"
+    : "我要接入的服务 / 端口是：<请在这里填写服务名、本地端口或 URL，例如 127.0.0.1:3000，以及是否需要自动过期时间>。";
+  return [
+    "请帮我在 host-doctor（宿主机 \`" + hostName + "\`，入口 \`http://" + hostAddr + "/\`）添加一个新的内网访问入口。",
+    targetLine,
+    "",
+    "要求：",
+    "1. 先读取 \`host-doctor\` skill，检查目标服务是否支持相对路径。",
+    "2. 自动选择合适的代理模式写入 \`~/.config/host-doctor/routes.yaml\`（可控相对路径用 \`path\` 子路径并开启 \`embed: true\`；写死根路径的第三方前端用 \`port\` 独立代理端口，临时服务设置 \`expiresAt\`；自带鉴权的用 \`direct\` 直连书签）。",
+    "3. 刷新或重载后实测返回 HTTP 200 并把最终可访问链接告诉我。",
+  ].join("\\n");
 }
 
 function renderSelectionDock() {
@@ -611,16 +630,16 @@ function renderOverview() {
                 });
                 const selCls = state.selected.has(key) ? " selected" : "";
                 return \`
-              <div class="sel-row\${selCls}" style="padding:10px 6px;margin:0 -6px;border-radius:8px;border-top:1px solid var(--border);display:flex;justify-content:space-between;gap:10px;align-items:flex-start">
-                <div style="display:flex;gap:9px;align-items:flex-start;min-width:0">
+              <div class="sel-row\${selCls}" style="padding:10px 6px;margin:0 -6px;border-radius:8px;border-top:1px solid var(--border);display:flex;justify-content:space-between;gap:12px;align-items:flex-start">
+                <div style="display:flex;gap:9px;align-items:flex-start;min-width:0;flex:1">
                   \${renderCb(key)}
-                  <div style="min-width:0">
-                    <div style="display:flex;gap:6px;align-items:center;margin-bottom:3px">
+                  <div class="wrap-text" style="min-width:0;flex:1">
+                    <div style="display:flex;gap:6px;align-items:center;margin-bottom:3px;flex-wrap:wrap">
                       \${statusTag(iss.severity)}
                       <span class="small muted">\${esc(iss.category)}</span>
                     </div>
                     <div style="font-weight:600;font-size:13.5px">\${esc(iss.title)}</div>
-                    \${iss.detail ? '<div class="small muted">' + esc(iss.detail) + '</div>' : ""}
+                    \${iss.detail ? '<div class="small muted wrap-text">' + esc(iss.detail) + '</div>' : ""}
                   </div>
                 </div>
                 <button class="xs" data-act="tab" data-val="\${iss.pluginId === "services" ? "services" : iss.pluginId === "schedules" ? "schedules" : "plugins"}">去处理</button>
@@ -653,7 +672,7 @@ function renderOverview() {
         <div class="card">
           <div class="card-title">
             <h3>工具入口与内网代理</h3>
-            <button class="xs primary" data-act="open-new-proxy">+ 暴露端口</button>
+            <button class="xs primary" data-act="copy-ai-add-route">🤖 让 AI 添加</button>
           </div>
           <div style="display:flex;flex-direction:column;gap:8px">
             \${routes.filter(r => r.enabled).map((r) => \`
@@ -924,7 +943,7 @@ function renderServices() {
                           ? '<button class="xs danger" data-act="ctrl-svc" data-id="' + esc(s.id) + '" data-op="stop">停止</button>'
                           : (s.kind === "systemd" ? '<button class="xs" data-act="ctrl-svc" data-id="' + esc(s.id) + '" data-op="start">启动</button>' : "")}
                         \${s.exposure === "local" && s.ports?.length
-                          ? '<button class="xs" data-act="quick-proxy" data-port="' + s.ports[0] + '" data-name="' + esc(s.name) + '">暴露给 Mac</button>'
+                          ? '<button class="xs" data-act="copy-ai-add-route" data-port="' + s.ports[0] + '" data-name="' + esc(s.name) + '">让 AI 暴露</button>'
                           : ""}
                         \${(s.kind === "systemd" || s.kind === "socket" || s.kind === "backup-file") && s.status !== "running"
                           ? '<button class="xs" data-act="archive-svc" data-id="' + esc(s.id) + '">移入回收站</button>'
@@ -1024,7 +1043,7 @@ function renderProxies() {
           <h3>内网代理与本地服务入口</h3>
           <div class="muted small">同一宿主机 IP 下共享 Doctor 登录态；第三方写死根路径的前端可选「独立代理端口」免改代码</div>
         </div>
-        <button class="primary sm" data-act="open-new-proxy">+ 暴露本地端口</button>
+        <button class="primary sm" data-act="copy-ai-add-route">🤖 复制 Prompt 让 AI 添加入口</button>
       </div>
       <div class="table-wrap">
         <table class="data">
@@ -1157,74 +1176,35 @@ function renderPlugins() {
 function renderModal() {
   const root = document.getElementById("modal-root");
   if (!state.modal) { root.innerHTML = ""; return; }
-  if (state.modal.type === "new-proxy") {
+  if (state.modal.type === "log") {
     root.innerHTML = \`
-      <div class="modal-backdrop" data-act="close-modal">
-        <div class="modal-box" onclick="event.stopPropagation()">
-          <div class="card-title">
-            <h3>暴露本地服务 / 新增直连入口</h3>
-            <button class="ghost sm" data-act="close-modal">✕</button>
-          </div>
-          <form id="proxy-form" style="display:flex;flex-direction:column;gap:12px">
-            <label style="display:flex;flex-direction:column;gap:4px">
-              <span class="small muted">显示名称</span>
-              <input type="text" name="name" value="\${esc(state.modal.name || "本地服务预览")}" required />
-            </label>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-              <label style="display:flex;flex-direction:column;gap:4px">
-                <span class="small muted">模式</span>
-                <select name="mode" id="pf-mode">
-                  <option value="port">独立代理端口（推荐，免改根路径）</option>
-                  <option value="path">子路径（/apps/...，适合相对路径）</option>
-                  <option value="direct">直连书签（自带登录服务）</option>
-                </select>
-              </label>
-              <label style="display:flex;flex-direction:column;gap:4px">
-                <span class="small muted">本机端口 (或直连 URL)</span>
-                <input type="text" name="target" value="\${esc(state.modal.port || "3000")}" placeholder="3000 或 http://10.x.x.x:3430" required />
-              </label>
-            </div>
-            <label style="display:flex;flex-direction:column;gap:4px">
-              <span class="small muted">自动过期时间（仅代理模式生效）</span>
-              <select name="ttlMinutes">
-                <option value="120">2 小时后自动关闭（推荐）</option>
-                <option value="480">8 小时后自动关闭</option>
-                <option value="0">常驻不过期</option>
-              </select>
-            </label>
-            <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px">
-              <button type="button" data-act="close-modal">取消</button>
-              <button type="submit" class="primary">立即生效</button>
-            </div>
-          </form>
-        </div>
-      </div>\`;
-  } else if (state.modal.type === "log") {
-    root.innerHTML = \`
-      <div class="modal-backdrop" data-act="close-modal">
-        <div class="modal-box" style="width:min(94vw,760px)" onclick="event.stopPropagation()">
+      <div class="modal-backdrop" data-act="close-modal-backdrop">
+        <div class="modal-box" style="width:min(94vw,760px)">
           <div class="card-title">
             <h3>\${esc(state.modal.title || "日志")}</h3>
-            <button class="ghost sm" data-act="close-modal">✕</button>
+            <button type="button" class="ghost sm" data-act="close-modal">✕</button>
           </div>
           <pre class="log-box">\${esc(state.modal.content || "加载中...")}</pre>
         </div>
       </div>\`;
   } else if (state.modal.type === "ai-preview") {
     const items = Array.from(state.selected.values());
-    const promptText = buildAiPrompt(items, state.aiCustomNote, state.data?.host);
+    const promptText = state.modal.overrideText ?? buildAiPrompt(items, state.aiCustomNote, state.data?.host);
+    const title = state.modal.title || ("复制给 AI 处理（已选 " + items.length + " 项）");
+    const isCustomSingle = Boolean(state.modal.overrideText);
     const presets = ["逐项核实根因并直接修复", "确认无用就归档或停用清理", "先只读排查分析，暂不改动"];
     root.innerHTML = \`
-      <div class="modal-backdrop" data-act="close-modal">
-        <div class="modal-box" style="width:min(94vw,760px)" onclick="event.stopPropagation()">
+      <div class="modal-backdrop" data-act="close-modal-backdrop">
+        <div class="modal-box" style="width:min(94vw,760px)">
           <div class="card-title">
             <div>
-              <h3>复制给 AI 处理（已选 \${items.length} 项）</h3>
+              <h3>\${esc(title)}</h3>
               <div class="small muted">可直接粘贴发给任意编码 Agent，包含宿主机定位与结构化明细</div>
             </div>
-            <button class="ghost sm" data-act="close-modal">✕</button>
+            <button type="button" class="ghost sm" data-act="close-modal">✕</button>
           </div>
 
+          \${isCustomSingle ? "" : \`
           <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px">
             \${items.map((it) =>
               '<span class="sel-chip"><span>' + esc(it.header.slice(0, 48)) + (it.header.length > 48 ? "…" : "") + '</span><button type="button" data-act="remove-sel" data-key="' + esc(it.key) + '" title="移除">✕</button></span>'
@@ -1239,12 +1219,12 @@ function renderModal() {
               </div>
             </div>
             <input type="text" id="ai-custom-note" style="width:100%" value="\${esc(state.aiCustomNote)}" placeholder="例如：帮我确认哪些服务已经废弃并安全归档" />
-          </div>
+          </div>\`}
 
           <textarea id="ai-prompt-textarea" class="prompt-box">\${esc(promptText)}</textarea>
 
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap">
-            <button type="button" class="sm danger" data-act="clear-selection">清空已选</button>
+            \${isCustomSingle ? '<span></span>' : '<button type="button" class="sm danger" data-act="clear-selection">清空已选</button>'}
             <div style="display:flex;gap:8px">
               <button type="button" data-act="close-modal">关闭</button>
               <button type="button" class="primary" data-act="copy-ai-from-modal">📋 复制全部文本</button>
@@ -1288,7 +1268,6 @@ function render() {
 }
 
 document.getElementById("btn-refresh").onclick = () => loadOverview(true).then(() => showToast("✓ 0-Token 检查已刷新"));
-document.getElementById("btn-new-proxy").onclick = () => { state.modal = { type: "new-proxy" }; renderModal(); };
 document.getElementById("btn-theme").onclick = () => {
   state.theme = state.theme === "dark" ? "light" : "dark";
   localStorage.setItem("hd_theme", state.theme);
@@ -1332,12 +1311,24 @@ document.addEventListener("click", async (ev) => {
     } else if (act === "close-modal") {
       state.modal = null;
       renderModal();
-    } else if (act === "open-new-proxy") {
-      state.modal = { type: "new-proxy" };
-      renderModal();
-    } else if (act === "quick-proxy") {
-      state.modal = { type: "new-proxy", port: btn.dataset.port, name: btn.dataset.name };
-      renderModal();
+    } else if (act === "close-modal-backdrop") {
+      if (ev.target === btn) {
+        state.modal = null;
+        renderModal();
+      }
+    } else if (act === "copy-ai-add-route") {
+      const prefill = btn.dataset.port ? { port: btn.dataset.port, name: btn.dataset.name } : null;
+      const text = buildAiAddRoutePrompt(state.data?.host, prefill);
+      const ok = await copyTextSafe(text);
+      if (ok) {
+        showToast("✓ 已复制「让 AI 添加入口」Prompt，粘贴发给 AI 即可");
+      } else {
+        state.modal = { type: "ai-preview", title: "让 AI 添加内网访问入口", overrideText: text };
+        renderModal();
+        const ta = document.getElementById("ai-prompt-textarea");
+        if (ta) { ta.focus(); ta.select(); }
+        showToast("已为你全选 Prompt，按 ⌘C 复制");
+      }
     } else if (act === "refresh") {
       await loadOverview(true);
       showToast("✓ 检查已刷新");
@@ -1477,29 +1468,10 @@ document.addEventListener("input", (ev) => {
   }
 });
 
-document.addEventListener("submit", async (ev) => {
-  if (ev.target.id !== "proxy-form") return;
-  ev.preventDefault();
-  const fd = new FormData(ev.target);
-  const mode = String(fd.get("mode") || "port");
-  const name = String(fd.get("name") || "").trim();
-  const target = String(fd.get("target") || "").trim();
-  const ttlMinutes = Number(fd.get("ttlMinutes") || 0);
-  const payload = { name, mode, ttlMinutes };
-  if (mode === "direct") {
-    payload.url = target.startsWith("http") ? target : ("http://" + target);
-  } else if (/^\\d+$/.test(target)) {
-    payload.localPort = Number(target);
-  } else {
-    payload.upstream = target.startsWith("http") ? target : ("http://" + target);
-  }
-  try {
-    const res = await api("/api/routes/add", { method: "POST", body: JSON.stringify(payload) });
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && state.modal) {
     state.modal = null;
-    await loadOverview(false);
-    showToast("✓ 已生效: " + (res.route?.publicUrl || name));
-  } catch (err) {
-    showToast("创建失败: " + err.message);
+    renderModal();
   }
 });
 

@@ -42,4 +42,15 @@ test("console HTML inline script has valid JS syntax and buildAiPrompt outputs a
   assert.match(prompt, /2\. \[服务 · systemd · running\] demo\.service/);
   assert.match(prompt, /host-doctor check --json/);
   assert.ok(prompt.includes("\n\n1. "), "newlines should be real line breaks, not literal backslash-n");
+
+  // Ensure modal boxes do not swallow click bubbling (regression guard for unclosable modals)
+  assert.ok(!html.includes('onclick="event.stopPropagation()"'), "modal-box must not swallow delegated clicks");
+
+  // Validate buildAiAddRoutePrompt helper
+  const routeFnMatch = scriptSrc.match(/function buildAiAddRoutePrompt\([\s\S]*?\n\}/);
+  assert.ok(routeFnMatch, "buildAiAddRoutePrompt should exist");
+  vm.runInContext(routeFnMatch[0], ctx);
+  const addPrompt = ctx.buildAiAddRoutePrompt({ name: "demo-host", publicHost: "10.0.0.2", port: 4700 }, { name: "vite", port: 5173 });
+  assert.match(addPrompt, /127\.0\.0\.1:5173/);
+  assert.match(addPrompt, /routes\.yaml/);
 });

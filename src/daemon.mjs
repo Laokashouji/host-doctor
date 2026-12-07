@@ -37,11 +37,11 @@ function cronToSystemdOnCalendar(expr) {
 function buildPathEnv() {
   const home = os.homedir();
   const candidates = [
-    path.dirname(process.execPath),
     path.join(home, ".local/bin"),
     path.join(home, ".local/share/pnpm/bin"),
     "/opt/homebrew/bin",
     "/usr/local/bin",
+    path.dirname(process.execPath),
     "/usr/bin",
     "/bin",
   ];
