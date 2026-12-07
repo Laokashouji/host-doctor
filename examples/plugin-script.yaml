@@ -1,0 +1,7 @@
+id: example-auth-check
+name: Example Auth Check
+description: Deterministic 0-token CLI token check
+check:
+  kind: script
+  command: ["node", "-e", "console.log(JSON.stringify({status:'ok',summary:'All tokens valid',issues:[]}))"]
+  timeoutSec: 15

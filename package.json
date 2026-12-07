@@ -1,0 +1,32 @@
+{
+  "name": "host-doctor",
+  "version": "0.1.0",
+  "description": "Zero-dependency local host health dashboard, pluginized checkup runner (0-token scripts + batched AI checks), and unified LAN auth reverse-proxy gateway.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "host-doctor": "./bin/host-doctor.mjs",
+    "doctor": "./bin/host-doctor.mjs"
+  },
+  "scripts": {
+    "check": "node --check bin/host-doctor.mjs src/*.mjs src/plugins/*.mjs test/*.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "devbox",
+    "homelab",
+    "health-check",
+    "reverse-proxy",
+    "systemd",
+    "launchd",
+    "ai-agent",
+    "plugin"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Laokashouji/host-doctor.git"
+  }
+}

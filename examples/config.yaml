@@ -1,0 +1,30 @@
+hostName: my-devbox
+server:
+  bind: 10.0.0.10
+  port: 4700
+  publicHost: 10.0.0.10
+services:
+  protected:
+    - host-doctor.service
+    - ssh.service
+schedules:
+  paseo:
+    enabled: auto
+  sources:
+    - id: custom-platform
+      label: Custom Platform
+      command: ["node", "/path/to/list-schedules.mjs"]
+gitWatch:
+  repos:
+    - name: dotfiles
+      path: ~/dotfiles
+aiRunner:
+  command: ["codex", "exec", "--sandbox", "read-only", "-"]
+  timeoutSec: 300
+notifiers:
+  - name: webhook
+    type: webhook
+    url: https://example.com/hook
+checkup:
+  schedule: "10 9 * * *"
+  timezone: Asia/Shanghai

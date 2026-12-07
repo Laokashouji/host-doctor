@@ -1,0 +1,9 @@
+id: example-ai-audit
+name: Example AI Audit
+description: Batched AI semantic audit with 0-token pre-collect skip optimization
+check:
+  kind: ai
+  prompt: |
+    Review the collected configuration snapshot and flag any conflicting rules or stale entries.
+  preCollect: ["sh", "-c", "ls -la ~/.config"]
+  skipIfUnchanged: true

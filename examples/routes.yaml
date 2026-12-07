@@ -1,0 +1,23 @@
+routes:
+  - id: forksync
+    name: ForkSync Console
+    mode: path
+    upstream: http://127.0.0.1:4789
+    pathPrefix: /apps/forksync/
+    enabled: true
+    embed: true
+    note: Mounted under single port via relative paths
+  - id: vite-preview
+    name: Local Vite Preview
+    mode: port
+    upstream: http://127.0.0.1:5173
+    publicPort: 14300
+    enabled: true
+    expiresAt: "2026-12-31T23:59:59.000Z"
+    note: Dedicated proxy port sharing LAN login cookie
+  - id: external-dashboard
+    name: Self-Authenticated Service
+    mode: direct
+    url: http://10.0.0.10:3430/
+    enabled: true
+    note: Direct bookmark
