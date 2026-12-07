@@ -20,12 +20,27 @@ export async function isForkSyncInstalled() {
   return res.ok && res.stdout.trim().length > 0;
 }
 
+async function fetchForkSyncUiOverview(uiUrl) {
+  if (!uiUrl) return null;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3500);
+    const res = await fetch(`${uiUrl.replace(/\/$/, "")}/api/overview`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
 export const forksyncPlugin = {
   id: "forksync",
   name: "ForkSync",
-  description: "上游仓库自动同步、AI 解冲突与发版管理（内嵌 Web 控制台）",
+  description: "上游仓库自动同步、AI 解冲突与发版管理（原生顶栏标签页）",
   layer: "builtin-optional",
   checkKind: "script",
+  tab: { id: "forksync", label: "ForkSync", kind: "forksync" },
 
   async check({ config }) {
     const started = Date.now();
@@ -40,35 +55,46 @@ export const forksyncPlugin = {
         pluginId: this.id,
         name: this.name,
         kind: "script",
+        tab: this.tab,
         status: "warn",
         summary: "未检测到 forksync 命令",
         issues: [{ severity: "warn", category: "ForkSync", title: "forksync 未安装", detail: "请确认 forksync 已加入 PATH。" }],
-        data: { installed: false, sessions: [] },
+        data: { installed: false, repos: [], sessions: [] },
         checkedAt: new Date().toISOString(),
         durationMs: Date.now() - started,
       };
     }
 
-    const [statusRes, doctorRes] = await Promise.all([
-      runQuiet("forksync", ["status", "--json"], 10000),
-      runQuiet("forksync", ["doctor", "--json"], 10000),
-    ]);
+    const uiUrl = config.forksync?.uiUrl || "http://127.0.0.1:4789";
+    const mountPath = config.forksync?.mountPath || "/apps/forksync/";
+
+    // Prefer live forksync-ui overview API (rich repo list + versions + last sync note); fall back to CLI.
+    const uiOverview = await fetchForkSyncUiOverview(uiUrl);
 
     let sessions = [];
-    try {
-      const parsed = JSON.parse(statusRes.stdout || "{}");
-      sessions = Array.isArray(parsed) ? parsed : Array.isArray(parsed.sessions) ? parsed.sessions : [];
-    } catch {}
-
+    let repos = [];
     let doctorOk = true;
-    let reposCount = 0;
-    try {
-      const d = JSON.parse(doctorRes.stdout || "{}");
-      doctorOk = d.ok !== false;
-      if (Array.isArray(d.checks)) {
-        reposCount = d.checks.filter((c) => String(c.name || "").startsWith("repo:")).length;
-      }
-    } catch {}
+    let jobs = [];
+
+    if (uiOverview && Array.isArray(uiOverview.repos)) {
+      repos = uiOverview.repos;
+      sessions = Array.isArray(uiOverview.sessions) ? uiOverview.sessions : [];
+      doctorOk = uiOverview.doctor?.ok !== false;
+      jobs = Array.isArray(uiOverview.jobs) ? uiOverview.jobs : [];
+    } else {
+      const [statusRes, doctorRes] = await Promise.all([
+        runQuiet("forksync", ["status", "--json"], 10000),
+        runQuiet("forksync", ["doctor", "--json"], 10000),
+      ]);
+      try {
+        const parsed = JSON.parse(statusRes.stdout || "{}");
+        sessions = Array.isArray(parsed) ? parsed : Array.isArray(parsed.sessions) ? parsed.sessions : [];
+      } catch {}
+      try {
+        const d = JSON.parse(doctorRes.stdout || "{}");
+        doctorOk = d.ok !== false;
+      } catch {}
+    }
 
     const issues = [];
     let status = "ok";
@@ -78,28 +104,32 @@ export const forksyncPlugin = {
         severity: "warn",
         category: "ForkSync",
         title: `${sessions.length} 个挂起的同步交接会话待处理`,
-        detail: sessions.map((s) => `${s.repoName || s.id} (${s.reason || s.status || "pending"})`).join("；"),
+        detail: sessions.map((s) => `${s.repoName || s.id}（${s.reason || s.status || "待处理"}）`).join("；"),
       });
     }
     if (!doctorOk) {
       status = "warn";
-      issues.push({ severity: "warn", category: "ForkSync", title: "forksync doctor 存在异常检查项", detail: "请在 ForkSync 控制台查看详情。" });
+      issues.push({ severity: "warn", category: "ForkSync", title: "forksync 环境检查存在异常", detail: "请切换到 ForkSync 标签页查看详情。" });
     }
 
     return {
       pluginId: this.id,
       name: this.name,
       kind: "script",
+      tab: this.tab,
       status,
-      summary: `${reposCount || "多"} 个托管仓库 · ${sessions.length} 个挂起会话${doctorOk ? "" : " · 环境告警"}`,
+      summary: `${repos.length || "多"} 个托管仓库 · ${sessions.length} 个挂起会话${doctorOk ? "" : " · 环境告警"}`,
       issues,
       data: {
         installed: true,
+        uiReachable: Boolean(uiOverview),
         doctorOk,
-        reposCount,
+        reposCount: repos.length,
+        repos,
         sessions,
-        uiUrl: config.forksync?.uiUrl || "http://127.0.0.1:4789",
-        mountPath: config.forksync?.mountPath || "/apps/forksync/",
+        jobs,
+        uiUrl,
+        mountPath,
       },
       checkedAt: new Date().toISOString(),
       durationMs: Date.now() - started,

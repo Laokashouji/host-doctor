@@ -90,6 +90,8 @@ export async function runScriptChecks({ config, routes, paths = getPaths() }) {
           ...res,
           description: desc.description,
           layer: desc.layer,
+          tab: res.tab || desc.tab || null,
+          actions: desc.manifest?.actions || [],
           enabled: true,
         });
       } catch (err) {

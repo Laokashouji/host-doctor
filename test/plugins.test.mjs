@@ -6,7 +6,8 @@ import test from "node:test";
 import { cronToHuman } from "../src/cron-human.mjs";
 import { loadConfig } from "../src/config.mjs";
 import { getPaths } from "../src/paths.mjs";
-import { parseCrontab, schedulesPlugin } from "../src/plugins/schedules.mjs";
+import { describeGitChanges } from "../src/plugins/git-watch.mjs";
+import { formatShortTime, parseCrontab, schedulesPlugin } from "../src/plugins/schedules.mjs";
 import { parseSsListening } from "../src/plugins/services.mjs";
 
 test("cronToHuman translates common cron and Paseo cadence strings", () => {
@@ -17,20 +18,40 @@ test("cronToHuman translates common cron and Paseo cadence strings", () => {
   assert.equal(cronToHuman("cron:35 9 * * 1 (Asia/Shanghai)"), "每周一 09:35");
 });
 
-test("parseCrontab extracts block names, slots, and human schedules", () => {
+test("parseCrontab collapses multi-slot blocks, applies aliases, and preserves wall-clock CST times", () => {
   const sample = `
-40 6 * * * /bin/bash /tmp/canteen/cron-daily.sh
+40 6 * * * /bin/bash /data/canteen-menu/cron-daily.sh
 # >>> demo-release >>>
 PATH=/usr/bin
 30 9 * * 1-5 python3 /tmp/sched.py tick --slot 09:30
+0 16 * * 1-5 python3 /tmp/sched.py tick --slot 16:00
+55 9 * * 6,0 python3 /tmp/sched.py tick --slot 09:55
 # <<< demo-release <<<
 `;
-  const items = parseCrontab(sample);
+  const items = parseCrontab(sample, { "demo-release": "发版节点调度" });
   assert.equal(items.length, 2);
-  assert.equal(items[0].name, "cron-daily.sh");
+  assert.equal(items[0].name, "canteen-menu / cron-daily.sh");
   assert.equal(items[0].cadenceHuman, "每天 06:40");
-  assert.equal(items[1].name, "demo-release (09:30)");
-  assert.equal(items[1].cadenceHuman, "工作日 09:30");
+  assert.equal(items[1].name, "发版节点调度");
+  assert.match(items[1].cadenceHuman, /工作日 2 次/);
+  assert.match(items[1].cadenceHuman, /周末 1 次/);
+
+  // Wall-clock CST timestamps must NOT shift by +14h as US Central Time
+  assert.equal(formatShortTime("Tue 2026-12-08 08:30:00 CST"), "12-08 08:30");
+});
+
+test("describeGitChanges produces natural Chinese summary instead of raw git porcelain codes", () => {
+  const numstat = new Map([["sync.sh", { add: 5, del: 2 }]]);
+  const res = describeGitChanges({
+    statusLines: [" M sync.sh"],
+    numstatMap: numstat,
+    branch: "master",
+    ahead: 0,
+    behind: 0,
+  });
+  assert.equal(res.titleSuffix, "有 1 个文件变动尚未提交");
+  assert.match(res.detail, /已修改 sync\.sh（新增 5 行、删除 2 行）/);
+  assert.ok(!res.detail.includes("M sync.sh"));
 });
 
 test("parseSsListening detects wildcard exposed vs loopback listeners", () => {

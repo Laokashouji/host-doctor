@@ -514,6 +514,29 @@ export async function createDoctorServer(options = {}) {
         return sendJson(res, 200, { ok: true, content });
       }
 
+      if (method === "POST" && pathname === "/api/forksync/action") {
+        const body = await parseJsonBody(req);
+        const op = body.op === "run" ? "run" : "check";
+        const repoPath = body.repoPath ? String(body.repoPath) : "";
+        const args = repoPath
+          ? [op, "--repo", repoPath, ...(op === "run" ? ["--escalate"] : ["--dry-run"])]
+          : ["run-all", ...(op === "run" ? ["--escalate"] : ["--dry-run"])];
+        const label = `ForkSync ${op === "run" ? "同步" : "试运行检查"}${body.repoName ? `: ${body.repoName}` : " (全部)"}`;
+        const job = startAsyncJob(label, async () => {
+          const { stdout, stderr } = await execFileAsync("forksync", args, {
+            timeout: 180000,
+            maxBuffer: 4 * 1024 * 1024,
+            env: { ...process.env, NODE_NO_WARNINGS: "1" },
+          });
+          const curCfg = loadConfig(paths);
+          const curRoutes = await refreshRoutes();
+          lastSnapshot = await runScriptChecks({ config: curCfg, routes: curRoutes, paths });
+          appendAudit({ actor: "web", action: `forksync-${op}`, target: body.repoName || "all" }, paths);
+          return { output: (stdout || stderr || "OK").trim().slice(-3000) };
+        });
+        return sendJson(res, 202, { ok: true, job });
+      }
+
       if (method === "POST" && pathname === "/api/actions/run") {
         const body = await parseJsonBody(req);
         const pluginId = String(body.pluginId || "");

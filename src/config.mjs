@@ -27,6 +27,7 @@ export const DEFAULT_CONFIG = {
   schedules: {
     disabledSources: [],
     paseo: { enabled: "auto" },
+    aliases: {},
     sources: [],
   },
   gitWatch: {

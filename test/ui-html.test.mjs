@@ -43,14 +43,15 @@ test("console HTML inline script has valid JS syntax and buildAiPrompt outputs a
   assert.match(prompt, /host-doctor check --json/);
   assert.ok(prompt.includes("\n\n1. "), "newlines should be real line breaks, not literal backslash-n");
 
-  // Ensure modal boxes do not swallow click bubbling (regression guard for unclosable modals)
+  // Ensure modal boxes do not swallow click bubbling & no iframe embedding
   assert.ok(!html.includes('onclick="event.stopPropagation()"'), "modal-box must not swallow delegated clicks");
+  assert.ok(!html.includes("<iframe"), "console should use native plugin tabs or new-tab links, not iframes");
 
-  // Validate buildAiAddRoutePrompt helper
-  const routeFnMatch = scriptSrc.match(/function buildAiAddRoutePrompt\([\s\S]*?\n\}/);
-  assert.ok(routeFnMatch, "buildAiAddRoutePrompt should exist");
-  vm.runInContext(routeFnMatch[0], ctx);
-  const addPrompt = ctx.buildAiAddRoutePrompt({ name: "demo-host", publicHost: "10.0.0.2", port: 4700 }, { name: "vite", port: 5173 });
-  assert.match(addPrompt, /127\.0\.0\.1:5173/);
-  assert.match(addPrompt, /routes\.yaml/);
+  // Validate natural-language AI request prompt builder
+  const reqFnMatch = scriptSrc.match(/function buildNaturalAiRequestPrompt\([\s\S]*?\n\}/);
+  assert.ok(reqFnMatch, "buildNaturalAiRequestPrompt should exist");
+  vm.runInContext(reqFnMatch[0], ctx);
+  const reqPrompt = ctx.buildNaturalAiRequestPrompt("把本机 5173 端口暴露给 MacBook 用 2 小时", { name: "demo-host", publicHost: "10.0.0.2", port: 4700 });
+  assert.match(reqPrompt, /5173 端口暴露给 MacBook/);
+  assert.match(reqPrompt, /routes\.yaml/);
 });
