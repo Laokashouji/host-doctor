@@ -326,7 +326,7 @@ async function collectPaseoSource(config) {
         : st === "paused"
           ? "paused"
           : st === "completed"
-            ? "paused"
+            ? "completed"
             : st === "failed" || st === "error"
               ? "error"
               : "ok";
@@ -367,7 +367,7 @@ async function collectExternalSource(src) {
       sourceLabel: src.label || src.id,
       schedule: String(item.schedule || ""),
       cadenceHuman: String(item.cadenceHuman || cronToHuman(item.schedule || "")),
-      status: ["ok", "warn", "error", "paused"].includes(item.status) ? item.status : "ok",
+      status: ["ok", "warn", "error", "paused", "completed"].includes(item.status) ? item.status : "ok",
       lastRun: item.lastRun || formatShortTime(item.lastRunAt),
       nextRun: item.nextRun || formatShortTime(item.nextRunAt),
       summary: String(item.summary || ""),
@@ -467,9 +467,11 @@ export const schedulesPlugin = {
     }
 
     const pausedCount = allItems.filter((t) => t.status === "paused").length;
+    const completedCount = allItems.filter((t) => t.status === "completed").length;
     const summaryParts = [`共 ${allItems.length} 个任务 (${sourcesMeta.filter((s) => s.enabled).length} 个数据源)`];
     if (erroredTasks.length) summaryParts.push(`${erroredTasks.length} 个失败`);
-    if (pausedCount) summaryParts.push(`${pausedCount} 个暂停/已完成`);
+    if (pausedCount) summaryParts.push(`${pausedCount} 个已暂停`);
+    if (completedCount) summaryParts.push(`${completedCount} 个已完成`);
 
     return {
       pluginId: this.id,

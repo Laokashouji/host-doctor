@@ -193,7 +193,33 @@ function extractJsonObject(raw) {
   throw new Error("Could not extract JSON object from AI runner output");
 }
 
-function buildBatchedAiPrompt({ hostName, snapshot, aiTasks }) {
+export function buildBatchedAiPrompt({ hostName, snapshot, aiTasks }) {
+  const svcPlugin = snapshot.plugins.find((p) => p.pluginId === "services");
+  const schedPlugin = snapshot.plugins.find((p) => p.pluginId === "schedules");
+  const fsPlugin = snapshot.plugins.find((p) => p.pluginId === "forksync");
+
+  const compactServices = (svcPlugin?.data?.services || [])
+    .filter((s) => s.kind !== "process" || s.exposure !== "local")
+    .slice(0, 30)
+    .map((s) => ({
+      name: s.id || s.name,
+      kind: s.kind,
+      status: s.status,
+      listen: s.listen,
+      exposure: s.exposure,
+      protected: Boolean(s.protected),
+    }));
+
+  const compactSchedules = (schedPlugin?.data?.items || [])
+    .slice(0, 50)
+    .map((t) => ({
+      name: t.name,
+      source: t.sourceLabel || t.source,
+      status: t.status,
+      cadence: t.cadenceHuman,
+      lastRun: t.lastRun,
+    }));
+
   const compactFacts = {
     host: hostName,
     status: snapshot.status,
@@ -204,6 +230,17 @@ function buildBatchedAiPrompt({ hostName, snapshot, aiTasks }) {
     plugins: snapshot.plugins
       .filter((p) => p.enabled && p.kind === "script")
       .map((p) => ({ id: p.pluginId, name: p.name, status: p.status, summary: p.summary })),
+    ...(compactServices.length ? { services: compactServices } : {}),
+    ...(compactSchedules.length ? { schedules: compactSchedules } : {}),
+    ...(fsPlugin?.data?.repos?.length
+      ? {
+          forksyncRepos: fsPlugin.data.repos.map((r) => ({
+            name: r.name,
+            version: r.version,
+            status: r.lastSync?.status || "unknown",
+          })),
+        }
+      : {}),
   };
 
   const taskBlocks = aiTasks

@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { listReports, loadConfig, saveConfig } from "../src/config.mjs";
 import { getPaths } from "../src/paths.mjs";
-import { runCheckup } from "../src/runner.mjs";
+import { buildBatchedAiPrompt, runCheckup } from "../src/runner.mjs";
 
 test("runCheckup executes 0-token script plugins + batched single-session AI check + skipIfUnchanged + notifier", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "host-doctor-runner-"));
@@ -110,4 +110,54 @@ console.log("NOTIFIED_OK");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("buildBatchedAiPrompt includes compact managed services and schedules detail for AI audits", () => {
+  const prompt = buildBatchedAiPrompt({
+    hostName: "demo-host",
+    snapshot: {
+      status: "ok",
+      disks: [],
+      quotas: [],
+      auth: [],
+      issues: [],
+      plugins: [
+        {
+          pluginId: "services",
+          name: "服务与端口",
+          kind: "script",
+          enabled: true,
+          status: "ok",
+          summary: "2 个运行中",
+          data: {
+            services: [
+              { id: "magpie.service", kind: "systemd", status: "running", listen: "0.0.0.0:3430", exposure: "lan-auth", protected: true },
+              { id: "pid-999", kind: "process", status: "running", listen: "127.0.0.1:45123", exposure: "local", protected: false },
+            ],
+          },
+        },
+        {
+          pluginId: "schedules",
+          name: "定时任务",
+          kind: "script",
+          enabled: true,
+          status: "ok",
+          summary: "共 2 个任务 · 1 个已暂停 · 1 个已完成",
+          data: {
+            items: [
+              { name: "Legacy Sync", sourceLabel: "Paseo", status: "paused", cadenceHuman: "已暂停", lastRun: "11-20 07:44" },
+              { name: "One-off Notice", sourceLabel: "Paseo", status: "completed", cadenceHuman: "已完成", lastRun: "11-30 09:30" },
+            ],
+          },
+        },
+      ],
+    },
+    aiTasks: [{ id: "audit", name: "Audit", prompt: "Check duplicates" }],
+  });
+
+  assert.match(prompt, /magpie\.service/);
+  assert.doesNotMatch(prompt, /pid-999/); // noisy local loopback process omitted
+  assert.match(prompt, /Legacy Sync/);
+  assert.match(prompt, /"status": "completed"/);
+  assert.match(prompt, /"status": "paused"/);
 });

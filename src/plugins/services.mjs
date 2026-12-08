@@ -439,13 +439,30 @@ export const servicesPlugin = {
     const failed = services.filter((s) => s.status === "error");
     const exposed = services.filter((s) => s.exposure === "exposed-risk");
     const backups = services.filter((s) => s.kind === "backup-file");
+    const protectedNames = Array.isArray(config.services?.protected) ? config.services.protected : [];
+    const byId = new Map(services.map((s) => [s.id, s]));
+
+    // Alert whenever any protected core service is down or missing (reuses protected list, zero extra config).
+    for (const pName of protectedNames) {
+      const svc = byId.get(pName);
+      if (svc && svc.status !== "running") {
+        status = "error";
+        issues.push({
+          severity: "error",
+          category: "核心服务",
+          title: `核心保护服务 ${pName} 未运行（当前：${svc.status}）`,
+          detail: svc.note || "该服务位于核心保护名单中，请尽快排查并恢复。",
+        });
+      }
+    }
 
     for (const s of failed) {
+      if (protectedNames.includes(s.id)) continue; // Already reported above as core service down
       status = "error";
       issues.push({
         severity: "error",
         category: "服务",
-        title: `用户服务 ${s.name} 处于 failed 状态`,
+        title: `用户服务 ${s.name} 处于失败状态`,
         detail: s.note || "请查看服务日志排查失败原因。",
       });
     }

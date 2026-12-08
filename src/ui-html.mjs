@@ -397,7 +397,7 @@ function statusTag(st) {
   const map = {
     ok: ["green", "正常"], online: ["green", "在线"], running: ["green", "运行中"],
     SYNCED_CLEAN: ["green", "无冲突已同步"], SYNCED_AI: ["green", "AI 已同步"], NO_CHANGE: ["green", "已是最新"],
-    warn: ["amber", "需关注"], paused: ["gray", "已暂停"], disabled: ["gray", "已停用"],
+    warn: ["amber", "需关注"], paused: ["gray", "已暂停"], completed: ["gray", "已完成"], disabled: ["gray", "已停用"],
     stopped: ["gray", "已停止"], error: ["red", "异常"], FAILED: ["red", "失败"],
   };
   const [c, l] = map[st] || ["gray", st || "未知"];
@@ -589,7 +589,7 @@ function renderTabs() {
 }
 
 function pickOverviewSchedules(allItems) {
-  const active = allItems.filter((t) => t.status !== "paused" && !t.systemNoise);
+  const active = allItems.filter((t) => t.status !== "paused" && t.status !== "completed" && !t.systemNoise);
   const errors = active.filter((t) => t.status === "error");
   const rest = active.filter((t) => t.status !== "error");
   // Balance across sources so one source never crowds out the rest
