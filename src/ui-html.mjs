@@ -701,27 +701,39 @@ function renderOverview() {
                   </div>\` : ""}
               </div>\` : ""}
 
-            \${latestReport.aiFindings?.length ? \`
+            \${(() => {
+              const allAi = latestReport.aiFindings || [];
+              const aiAlerts = allAi.map((f, idx) => ({ f, idx })).filter(({ f }) => f.status !== "ok");
+              const aiOk = allAi.filter((f) => f.status === "ok");
+              if (!allAi.length) return "";
+              return \`
               <div style="margin-bottom:8px">
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
-                  <span class="small muted" style="font-weight:600">AI 语义检查结论</span>
-                  <button class="xs ghost" data-act="select-group" data-group="ov-rep-ai">全选</button>
-                </div>
-                \${latestReport.aiFindings.map((f, idx) => {
-                  const key = regItem("rep-ai:" + latestReport.id + ":" + idx, {
-                    kind: "AI结论",
-                    group: "ov-rep-ai",
-                    header: "[AI体检 · " + (f.plugin || f.pluginId) + " · " + f.status + "] " + f.text,
-                    details: ["报告日期：" + latestReport.date + (latestReport.time ? " " + latestReport.time : "")],
-                  });
-                  return \`
-                  <div class="sel-row\${state.selected.has(key) ? " selected" : ""}" style="display:flex;gap:8px;align-items:flex-start;padding:7px 6px;margin:0 -6px;border-radius:7px;border-top:1px solid var(--border);font-size:13px">
-                    \${renderCb(key)}
-                    \${statusTag(f.status)}
-                    <div class="wrap-text" style="min-width:0;flex:1"><strong>\${esc(f.plugin || f.pluginId)}</strong>：\${esc(f.text)}</div>
-                  </div>\`;
-                }).join("")}
-              </div>\` : ""}
+                \${aiAlerts.length ? \`
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+                    <span class="small muted" style="font-weight:600">AI 检查需关注 (\${aiAlerts.length})</span>
+                    <button class="xs ghost" data-act="select-group" data-group="ov-rep-ai">全选</button>
+                  </div>
+                  \${aiAlerts.map(({ f, idx }) => {
+                    const key = regItem("rep-ai:" + latestReport.id + ":" + idx, {
+                      kind: "AI结论",
+                      group: "ov-rep-ai",
+                      header: "[AI体检 · " + (f.plugin || f.pluginId) + " · " + f.status + "] " + f.text,
+                      details: ["报告日期：" + latestReport.date + (latestReport.time ? " " + latestReport.time : "")],
+                    });
+                    return \`
+                    <div class="sel-row\${state.selected.has(key) ? " selected" : ""}" style="display:flex;gap:8px;align-items:flex-start;padding:7px 6px;margin:0 -6px;border-radius:7px;border-top:1px solid var(--border);font-size:13px">
+                      \${renderCb(key)}
+                      \${statusTag(f.status)}
+                      <div class="wrap-text" style="min-width:0;flex:1"><strong>\${esc(f.plugin || f.pluginId)}</strong>：\${esc(f.text)}</div>
+                    </div>\`;
+                  }).join("")}
+                \` : ""}
+                \${aiOk.length ? \`
+                  <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding-top:\${aiAlerts.length ? "8px" : "2px"}">
+                    \${aiOk.map((f) => '<span class="tag green">✓ ' + esc(f.plugin || f.pluginId) + ' 正常</span>').join("")}
+                  </div>\` : ""}
+              </div>\`;
+            })()}
 
             \${latestReport.suggestions?.length ? \`
               <div>
