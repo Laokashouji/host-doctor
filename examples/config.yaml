@@ -10,6 +10,9 @@ services:
 schedules:
   paseo:
     enabled: auto
+  pinned: []
+  order: []
+  history: {}
   sources:
     - id: custom-platform
       label: Custom Platform
@@ -21,9 +24,32 @@ gitWatch:
 aiRunner:
   command: ["codex", "exec", "--sandbox", "read-only", "-"]
   timeoutSec: 300
+aiFixer:
+  # Supported modes: paseo | cli | custom | copy (can also be configured in the web Settings view)
+  mode: cli
+  timeoutSec: 300
+  paseo:
+    provider: ""
+    model: ""
+    permission: safe-fix
+    workspaceId: ""
+    webOrigin: ""
+  cli:
+    tool: codex
+    permission: safe-fix
+    model: ""
+    timeoutSec: 300
+  custom:
+    command: "/path/to/dispatch-ai-fix.sh"
+    timeoutSec: 60
+inbox:
+  forwardPolicy: warn-and-error
+  forwarders: []
+  syncCommands: []
 notifiers:
   - name: webhook
     type: webhook
+    onlyOnIssue: true
     url: https://example.com/hook
 checkup:
   schedule: "10 9 * * *"

@@ -33,8 +33,17 @@ export function parseSsListening(stdout) {
     const procMatch = line.match(/users:\(\("([^"]+)",pid=(\d+)/);
     const procName = procMatch ? procMatch[1] : "";
     const pid = procMatch ? Number(procMatch[2]) : null;
-    const isWildcard = bind === "0.0.0.0" || bind === "*" || bind === "::" || bind === "";
-    const isLoopback = bind === "127.0.0.1" || bind === "::1";
+    const normalizedBind = bind.split("%")[0].toLowerCase();
+    const isWildcard =
+      normalizedBind === "0.0.0.0" ||
+      normalizedBind === "*" ||
+      normalizedBind === "::" ||
+      normalizedBind === "::ffff:0.0.0.0" ||
+      normalizedBind === "";
+    const isLoopback =
+      normalizedBind === "::1" ||
+      /^127(?:\.\d{1,3}){3}$/.test(normalizedBind) ||
+      /^::ffff:127(?:\.\d{1,3}){3}$/.test(normalizedBind);
     listeners.push({ bind: isWildcard ? "0.0.0.0" : bind, port, listen: `${bind}:${port}`, pid, procName, isWildcard, isLoopback });
   }
   return listeners;
@@ -99,7 +108,7 @@ async function listLinuxSystemdServices(config, routes) {
   if (regularUnits.length > 0) {
     const showRes = await runQuiet(
       "systemctl",
-      ["--user", "show", ...regularUnits, "--property=Id,ActiveState,SubState,UnitFileState,MainPID,Description,Result"],
+      ["--user", "show", ...regularUnits, "--property=Id,ActiveState,SubState,UnitFileState,MainPID,Description,Result,Type,TriggeredBy"],
       8000
     );
     for (const block of showRes.stdout.split(/\n\n+/)) {
@@ -156,6 +165,8 @@ async function listLinuxSystemdServices(config, routes) {
     const subState = props.SubState || "";
     const unitFileState = props.UnitFileState || "disabled";
     const mainPid = Number(props.MainPID || 0) || null;
+    const triggeredBy = String(props.TriggeredBy || "").trim();
+    const triggeredByTimer = /\.timer(?:\s|$)/.test(triggeredBy);
     const isProtected = protectedSet.has(u.name) || u.name === "host-doctor.service";
 
     // Match listening sockets owned by MainPID (or systemd cgroup fallback)
@@ -201,6 +212,8 @@ async function listLinuxSystemdServices(config, routes) {
       activeState,
       subState,
       unitFileState,
+      ...(triggeredBy ? { triggeredBy } : {}),
+      ...(triggeredByTimer ? { triggeredByTimer: true } : {}),
       listen: listenStr,
       ports,
       exposure,
@@ -419,6 +432,59 @@ export async function restoreService({ trashId, paths = getPaths() }) {
   return { ok: true, id: manifest.id, trashId };
 }
 
+export function collectServiceIssues({ services, protectedNames = [], systemdSchedulesEnabled = true }) {
+  const issues = [];
+  let status = "ok";
+  const failed = services.filter((s) => s.status === "error");
+  const exposed = services.filter((s) => s.exposure === "exposed-risk");
+  const byId = new Map(services.map((s) => [s.id, s]));
+
+  // Alert whenever any protected core service is down or missing (reuses protected list, zero extra config).
+  for (const pName of protectedNames) {
+    const svc = byId.get(pName);
+    if (svc && svc.status !== "running") {
+      status = "error";
+      issues.push({
+        severity: "error",
+        category: "核心服务",
+        title: `核心保护服务 ${pName} 未运行（当前：${svc.status}）`,
+        detail: svc.note || "该服务位于核心保护名单中，请尽快排查并恢复。",
+      });
+    }
+  }
+
+  let ownFailedCount = 0;
+  let timerFailedCount = 0;
+  for (const s of failed) {
+    if (protectedNames.includes(s.id)) continue; // Already reported above as core service down
+    // Timer-triggered oneshot failures are owned by schedules plugin (with exit code, result & trigger time)
+    if (systemdSchedulesEnabled && s.triggeredByTimer) {
+      timerFailedCount += 1;
+      continue;
+    }
+    ownFailedCount += 1;
+    status = "error";
+    issues.push({
+      severity: "error",
+      category: "服务",
+      title: `用户服务 ${s.name} 处于失败状态`,
+      detail: s.note || "请查看服务日志排查失败原因。",
+    });
+  }
+  if (exposed.length > 0) {
+    if (status === "ok") status = "warn";
+    const portList = exposed.flatMap((s) => s.ports).join(" / ");
+    issues.push({
+      severity: "warn",
+      category: "端口暴露",
+      title: `${exposed.length} 个非托管进程直接监听 0.0.0.0（端口 ${portList}）`,
+      detail: exposed.map((s) => `${s.listen} (${s.name})`).join("；"),
+    });
+  }
+
+  return { status, issues, ownFailedCount, timerFailedCount, exposedCount: exposed.length };
+}
+
 export const servicesPlugin = {
   id: "services",
   name: "服务与端口",
@@ -434,53 +500,21 @@ export const servicesPlugin = {
         : await listMacServices(config);
     const trash = listTrash(paths);
 
-    const issues = [];
-    let status = "ok";
-    const failed = services.filter((s) => s.status === "error");
-    const exposed = services.filter((s) => s.exposure === "exposed-risk");
     const backups = services.filter((s) => s.kind === "backup-file");
     const protectedNames = Array.isArray(config.services?.protected) ? config.services.protected : [];
-    const byId = new Map(services.map((s) => [s.id, s]));
-
-    // Alert whenever any protected core service is down or missing (reuses protected list, zero extra config).
-    for (const pName of protectedNames) {
-      const svc = byId.get(pName);
-      if (svc && svc.status !== "running") {
-        status = "error";
-        issues.push({
-          severity: "error",
-          category: "核心服务",
-          title: `核心保护服务 ${pName} 未运行（当前：${svc.status}）`,
-          detail: svc.note || "该服务位于核心保护名单中，请尽快排查并恢复。",
-        });
-      }
-    }
-
-    for (const s of failed) {
-      if (protectedNames.includes(s.id)) continue; // Already reported above as core service down
-      status = "error";
-      issues.push({
-        severity: "error",
-        category: "服务",
-        title: `用户服务 ${s.name} 处于失败状态`,
-        detail: s.note || "请查看服务日志排查失败原因。",
-      });
-    }
-    if (exposed.length > 0) {
-      if (status === "ok") status = "warn";
-      const portList = exposed.flatMap((s) => s.ports).join(" / ");
-      issues.push({
-        severity: "warn",
-        category: "端口暴露",
-        title: `${exposed.length} 个非托管进程直接监听 0.0.0.0（端口 ${portList}）`,
-        detail: exposed.map((s) => `${s.listen} (${s.name})`).join("；"),
-      });
-    }
+    const systemdSchedulesEnabled =
+      process.platform === "linux" && !(config.schedules?.disabledSources || []).includes("systemd");
+    const { status, issues, ownFailedCount, timerFailedCount, exposedCount } = collectServiceIssues({
+      services,
+      protectedNames,
+      systemdSchedulesEnabled,
+    });
 
     const runningCount = services.filter((s) => s.status === "running").length;
     const summaryParts = [`${runningCount} 个运行中`];
-    if (failed.length) summaryParts.push(`${failed.length} 个失败`);
-    if (exposed.length) summaryParts.push(`${exposed.length} 个 0.0.0.0 临时暴露`);
+    if (ownFailedCount) summaryParts.push(`${ownFailedCount} 个失败`);
+    if (timerFailedCount) summaryParts.push(`${timerFailedCount} 个定时单元失败（见定时任务）`);
+    if (exposedCount) summaryParts.push(`${exposedCount} 个 0.0.0.0 临时暴露`);
     if (backups.length) summaryParts.push(`${backups.length} 个备份残留`);
 
     return {

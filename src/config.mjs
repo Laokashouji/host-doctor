@@ -26,8 +26,11 @@ export const DEFAULT_CONFIG = {
   },
   schedules: {
     disabledSources: [],
-    paseo: { enabled: "auto" },
+    paseo: { enabled: "auto", webBaseUrl: "" },
     aliases: {},
+    pinned: [],
+    order: [],
+    history: {},
     sources: [],
   },
   gitWatch: {
@@ -42,6 +45,45 @@ export const DEFAULT_CONFIG = {
     command: [],
     timeoutSec: 600,
     env: {},
+  },
+  aiFixer: {
+    mode: "",
+    command: [],
+    timeoutSec: 300,
+    env: {},
+    label: "",
+    paseo: {
+      provider: "",
+      model: "",
+      thinking: "",
+      permission: "safe-fix",
+      mode: "",
+      workspaceId: "",
+      cwd: "",
+      openMode: "desktop",
+      webOrigin: "",
+      serverId: "",
+    },
+    cli: {
+      tool: "codex",
+      permission: "safe-fix",
+      model: "",
+      cwd: "",
+      timeoutSec: 300,
+    },
+    custom: {
+      command: "",
+      timeoutSec: 300,
+    },
+    copy: {
+      withContext: true,
+    },
+  },
+  inbox: {
+    forwardPolicy: "warn-and-error",
+    forwarders: [],
+    syncCommands: [],
+    maxItems: 200,
   },
   notifiers: [],
   checkup: {
@@ -84,7 +126,12 @@ export function loadConfig(paths = getPaths()) {
   if (!Array.isArray(merged.services.ignoredExposedPorts)) merged.services.ignoredExposedPorts = [];
   if (!merged.services.notes || typeof merged.services.notes !== "object") merged.services.notes = {};
   if (!Array.isArray(merged.schedules.disabledSources)) merged.schedules.disabledSources = [];
+  if (!Array.isArray(merged.schedules.pinned)) merged.schedules.pinned = [];
+  if (!Array.isArray(merged.schedules.order)) merged.schedules.order = [];
+  if (!merged.schedules.history || typeof merged.schedules.history !== "object") merged.schedules.history = {};
   if (!Array.isArray(merged.schedules.sources)) merged.schedules.sources = [];
+  if (!Array.isArray(merged.inbox.forwarders)) merged.inbox.forwarders = [];
+  if (!Array.isArray(merged.inbox.syncCommands)) merged.inbox.syncCommands = [];
   if (!Array.isArray(merged.gitWatch.repos)) merged.gitWatch.repos = [];
   if (!Array.isArray(merged.notifiers)) merged.notifiers = [];
   return merged;
@@ -235,4 +282,115 @@ export function readTailLines(filePath, maxLines = 200) {
   const raw = fs.readFileSync(resolved, "utf8");
   const lines = raw.split(/\r?\n/);
   return lines.slice(-maxLines).join("\n");
+}
+
+export function loadFixSessions(limit = 30, paths = getPaths()) {
+  if (!fs.existsSync(paths.fixSessionsFile)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(paths.fixSessionsFile, "utf8"));
+    return (Array.isArray(parsed) ? parsed : []).slice(0, limit);
+  } catch {
+    return [];
+  }
+}
+
+export function appendFixSession(session, paths = getPaths()) {
+  const existing = loadFixSessions(50, paths).filter((s) => s && s.id !== session.id);
+  const next = [session, ...existing].slice(0, 30);
+  writeFileAtomic(paths.fixSessionsFile, `${JSON.stringify(next, null, 2)}\n`);
+  return next;
+}
+
+export function updateFixSession(id, patch, paths = getPaths()) {
+  const existing = loadFixSessions(50, paths);
+  let updated = null;
+  const next = existing.map((s) => {
+    if (s && s.id === id) {
+      updated = { ...s, ...patch, updatedAt: new Date().toISOString() };
+      return updated;
+    }
+    return s;
+  });
+  if (updated) {
+    writeFileAtomic(paths.fixSessionsFile, `${JSON.stringify(next.slice(0, 30), null, 2)}\n`);
+  }
+  return { session: updated, fixSessions: next.slice(0, 30) };
+}
+
+export function loadInbox(limit = 60, paths = getPaths()) {
+  if (!fs.existsSync(paths.inboxFile)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(paths.inboxFile, "utf8"));
+    return (Array.isArray(parsed) ? parsed : []).slice(0, limit);
+  } catch {
+    return [];
+  }
+}
+
+export function saveInbox(items, paths = getPaths()) {
+  writeFileAtomic(paths.inboxFile, `${JSON.stringify(items, null, 2)}\n`);
+}
+
+export function upsertInboxItem(entry, { maxItems = 200 } = {}, paths = getPaths()) {
+  const existing = loadInbox(maxItems + 50, paths);
+  const dedupeKey = String(entry.dedupeKey || "").trim();
+  if (dedupeKey) {
+    const idx = existing.findIndex((x) => x && x.dedupeKey === dedupeKey);
+    if (idx >= 0) {
+      const prev = existing[idx];
+      const merged = {
+        ...prev,
+        ...entry,
+        id: prev.id,
+        read: prev.read,
+        forwarded: prev.forwarded || Boolean(entry.forwarded),
+        createdAt: prev.createdAt || entry.createdAt,
+      };
+      existing[idx] = merged;
+      saveInbox(existing.slice(0, maxItems), paths);
+      return { item: merged, isNew: false };
+    }
+  }
+  const item = {
+    id: entry.id || `msg-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+    source: String(entry.source || "system"),
+    sourceLabel: String(entry.sourceLabel || entry.source || "系统"),
+    taskId: String(entry.taskId || ""),
+    level: ["info", "warn", "error"].includes(entry.level) ? entry.level : "info",
+    title: String(entry.title || "通知"),
+    body: String(entry.body || ""),
+    url: String(entry.url || ""),
+    dedupeKey,
+    read: Boolean(entry.read),
+    forwarded: Boolean(entry.forwarded),
+    createdAt: entry.createdAt || new Date().toISOString(),
+  };
+  const next = [item, ...existing]
+    .sort((a, b) => Date.parse(b.createdAt || 0) - Date.parse(a.createdAt || 0))
+    .slice(0, maxItems);
+  saveInbox(next, paths);
+  return { item, isNew: true };
+}
+
+export function markInboxRead({ id = "", all = false } = {}, paths = getPaths()) {
+  const existing = loadInbox(300, paths);
+  let changed = false;
+  for (const item of existing) {
+    if (!item) continue;
+    if (all || item.id === id) {
+      if (!item.read) {
+        item.read = true;
+        changed = true;
+      }
+    }
+  }
+  if (changed) saveInbox(existing, paths);
+  return existing;
+}
+
+export function deleteInboxItem({ id = "", clearRead = false } = {}, paths = getPaths()) {
+  const existing = loadInbox(300, paths);
+  const next = clearRead ? existing.filter((x) => x && !x.read) : existing.filter((x) => x && x.id !== id);
+  saveInbox(next, paths);
+  return next;
 }

@@ -31,6 +31,8 @@ export function getPaths(overrides = {}) {
     authKeyFile: path.join(configDir, "auth.key"),
     reportsDir: path.join(stateDir, "reports"),
     hashesFile: path.join(stateDir, "precollect-hashes.json"),
+    fixSessionsFile: path.join(stateDir, "fix-sessions.json"),
+    inboxFile: path.join(stateDir, "inbox.json"),
     trashDir: path.join(stateDir, "trash"),
     auditLogFile: path.join(stateDir, "audit.log"),
     serviceLogFile: path.join(stateDir, "service.log"),

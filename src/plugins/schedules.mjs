@@ -3,7 +3,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { cronToHuman } from "../cron-human.mjs";
+import {
+  computeCronNextRuns,
+  cronToHuman,
+  formatDayRelativeLabel,
+  formatRelativeEta,
+  getTzParts,
+  parseTimestampToMs,
+} from "../cron-human.mjs";
+import { readTaskLatestBrief } from "../schedule-history.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -59,6 +67,26 @@ function inferReadableCronName(cmd, blockLabel) {
   return cmd.slice(0, 48);
 }
 
+function extractCronLogFile(cmd) {
+  const m = String(cmd || "").match(/>>?\s*(?:"([^"]+)"|'([^']+)'|(\S+))/);
+  const candidate = m ? m[1] || m[2] || m[3] || "" : "";
+  if (!candidate || candidate === "/dev/null" || candidate.startsWith("&")) return "";
+  return candidate;
+}
+
+function readLogLastRunInfo(logPath) {
+  if (!logPath) return { display: "", iso: "" };
+  try {
+    const resolved = logPath.startsWith("~/") ? path.join(os.homedir(), logPath.slice(2)) : logPath;
+    const st = fs.statSync(resolved);
+    if (!st.isFile()) return { display: "", iso: "" };
+    const iso = st.mtime.toISOString();
+    return { display: formatShortTime(iso), iso };
+  } catch {
+    return { display: "", iso: "" };
+  }
+}
+
 export function parseCrontab(raw, aliases = {}) {
   const entries = [];
   let blockLabel = "";
@@ -110,6 +138,8 @@ export function parseCrontab(raw, aliases = {}) {
     const inferred = inferReadableCronName(e.cmd, "");
     const scriptBase = (e.cmd.match(/([A-Za-z0-9_.-]+\.(?:sh|py|mjs|js))/) || [])[1] || "";
     const name = resolveAlias(aliases, inferred, scriptBase) || inferred;
+    const logPath = extractCronLogFile(e.cmd);
+    const logInfo = readLogLastRunInfo(logPath);
     items.push({
       id: `cron-${idx}`,
       name,
@@ -118,15 +148,19 @@ export function parseCrontab(raw, aliases = {}) {
       schedule: e.expr,
       cadenceHuman: cronToHuman(e.expr),
       status: "ok",
-      lastRun: "由 cron 调度",
+      lastRun: logInfo.display || "由 cron 调度",
+      lastRunAt: logInfo.iso || "",
       nextRun: "按周期触发",
       summary: e.cmd.length > 96 ? `${e.cmd.slice(0, 93)}...` : e.cmd,
+      ...(logPath ? { logKind: "file", logPath } : {}),
     });
   }
 
   for (const [block, list] of grouped.entries()) {
     idx += 1;
     const name = resolveAlias(aliases, block) || block;
+    const logPath = list.map((x) => extractCronLogFile(x.cmd)).find(Boolean) || "";
+    const logInfo = readLogLastRunInfo(logPath);
     if (list.length === 1) {
       items.push({
         id: `cron-${idx}`,
@@ -136,9 +170,11 @@ export function parseCrontab(raw, aliases = {}) {
         schedule: list[0].expr,
         cadenceHuman: cronToHuman(list[0].expr),
         status: "ok",
-        lastRun: "由 cron 调度",
+        lastRun: logInfo.display || "由 cron 调度",
+        lastRunAt: logInfo.iso || "",
         nextRun: "按周期触发",
         summary: list[0].cmd.length > 96 ? `${list[0].cmd.slice(0, 93)}...` : list[0].cmd,
+        ...(logPath ? { logKind: "file", logPath } : {}),
       });
     } else {
       const humans = list.map((x) => cronToHuman(x.expr));
@@ -160,9 +196,11 @@ export function parseCrontab(raw, aliases = {}) {
         schedule: list.map((x) => x.expr).join("; "),
         cadenceHuman,
         status: "ok",
-        lastRun: "由 cron 调度",
+        lastRun: logInfo.display || "由 cron 调度",
+        lastRunAt: logInfo.iso || "",
         nextRun: "按时段触发",
         summary: `合并 ${list.length} 个定时触发点：${humans.slice(0, 4).join("、")}${humans.length > 4 ? " 等" : ""}`,
+        ...(logPath ? { logKind: "file", logPath } : {}),
       });
     }
   }
@@ -226,6 +264,8 @@ async function collectSystemdTimersSource(aliases) {
     const status = !active ? "paused" : failed ? "error" : "ok";
     const nextStr = formatShortTime(tp.NextElapseUSecRealtime);
     const lastStr = formatShortTime(tp.LastTriggerUSec);
+    const nextMs = parseTimestampToMs(tp.NextElapseUSecRealtime);
+    const lastMs = parseTimestampToMs(tp.LastTriggerUSec);
     const isSystemNoise = timerUnit.includes("launchpadlib") || timerUnit.includes("updater");
 
     items.push({
@@ -237,10 +277,14 @@ async function collectSystemdTimersSource(aliases) {
       cadenceHuman: nextStr !== "—" ? `下次 ${nextStr}` : timerUnit,
       status,
       lastRun: lastStr,
+      lastRunAt: lastMs ? new Date(lastMs).toISOString() : "",
       nextRun: nextStr,
+      nextRunAt: nextMs ? new Date(nextMs).toISOString() : "",
       systemNoise: isSystemNoise,
+      logKind: "unit",
+      logPath: svcUnit,
       summary: failed
-        ? `${svcUnit} 执行失败（${svcResult}，退出码 ${sp.ExecMainStatus || "?"}）`
+        ? `${svcUnit} 执行失败（${svcResult}，退出码 ${sp.ExecMainStatus || "?"}${lastStr && lastStr !== "—" ? `，触发于 ${lastStr}` : ""}）`
         : `${svcUnit} · ${svcResult === "success" ? "上次正常" : svcResult || "就绪"}`,
     });
   }
@@ -333,6 +377,7 @@ async function collectPaseoSource(config) {
     const statusZh = { active: "运行中", paused: "已暂停", completed: "已完成", failed: "失败", error: "异常" }[st] || st;
     return {
       id: `paseo-${s.id}`,
+      rawId: String(s.id || ""),
       name: s.name || s.id,
       source: "paseo",
       sourceLabel: "Paseo",
@@ -340,7 +385,9 @@ async function collectPaseoSource(config) {
       cadenceHuman: st === "paused" ? "已暂停" : st === "completed" ? "已完成（一次性）" : cronToHuman(s.cadence || ""),
       status,
       lastRun: formatShortTime(s.lastRunAt),
+      lastRunAt: s.lastRunAt ? String(s.lastRunAt) : "",
       nextRun: formatShortTime(s.nextRunAt),
+      nextRunAt: s.nextRunAt ? String(s.nextRunAt) : "",
       summary: `${s.target || "agent"} · ${statusZh}`,
     };
   });
@@ -362,6 +409,7 @@ async function collectExternalSource(src) {
     const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.items) ? parsed.items : [];
     const items = list.map((item, idx) => ({
       id: `${src.id}-${item.id || idx + 1}`,
+      rawId: String(item.rawId || item.id || ""),
       name: String(item.name || item.id || `任务 ${idx + 1}`),
       source: src.id,
       sourceLabel: src.label || src.id,
@@ -369,7 +417,9 @@ async function collectExternalSource(src) {
       cadenceHuman: String(item.cadenceHuman || cronToHuman(item.schedule || "")),
       status: ["ok", "warn", "error", "paused", "completed"].includes(item.status) ? item.status : "ok",
       lastRun: item.lastRun || formatShortTime(item.lastRunAt),
+      lastRunAt: item.lastRunAt ? String(item.lastRunAt) : "",
       nextRun: item.nextRun || formatShortTime(item.nextRunAt),
+      nextRunAt: item.nextRunAt ? String(item.nextRunAt) : "",
       summary: String(item.summary || ""),
       url: item.url ? String(item.url) : "",
     }));
@@ -386,10 +436,14 @@ export const schedulesPlugin = {
   layer: "builtin",
   checkKind: "script",
 
-  async check({ config }) {
+  async check({ config, paths }) {
     const started = Date.now();
     const disabledSources = new Set(config.schedules?.disabledSources || []);
     const aliases = config.schedules?.aliases || {};
+    const pinnedSet = new Set(config.schedules?.pinned || []);
+    const orderList = Array.isArray(config.schedules?.order) ? config.schedules.order : [];
+    const orderIndex = new Map(orderList.map((id, i) => [id, i]));
+    const historyMap = config.schedules?.history || {};
     const sourcesMeta = [];
     const allItems = [];
     const issues = [];
@@ -466,9 +520,187 @@ export const schedulesPlugin = {
       });
     }
 
-    const pausedCount = allItems.filter((t) => t.status === "paused").length;
-    const completedCount = allItems.filter((t) => t.status === "completed").length;
-    const summaryParts = [`共 ${allItems.length} 个任务 (${sourcesMeta.filter((s) => s.enabled).length} 个数据源)`];
+    // Enrich with pinned/order metadata, history capability, next-run computation, and timeline data
+    const now = new Date();
+    const nowMs = now.getTime();
+    const timezone = config.checkup?.timezone || "Asia/Shanghai";
+    const nowParts = getTzParts(nowMs, timezone);
+
+    const enriched = allItems.map((t, origIdx) => {
+      const brief = readTaskLatestBrief({ task: t, config, paths });
+      const hasHistory = Boolean(
+        historyMap[t.id] ||
+          historyMap[t.name] ||
+          historyMap[t.source] ||
+          t.id?.includes("forksync") ||
+          t.id?.includes("host-doctor-checkup") ||
+          t.source === "paseo" ||
+          (t.logKind === "file" && t.logPath)
+      );
+
+      const isPausedOrDone = t.status === "paused" || t.status === "completed";
+      const eventDriven =
+        !isPausedOrDone &&
+        !t.schedule &&
+        (/事件|webhook/i.test(String(t.cadenceHuman || "")) || /事件|webhook/i.test(String(t.nextRun || "")));
+
+      // Compute upcoming timestamps
+      let upcomingRuns = [];
+      if (!isPausedOrDone && !eventDriven) {
+        const computed = computeCronNextRuns(t.schedule, { now, timezone, count: 6, horizonDays: 8 });
+        if (computed.length > 0) {
+          upcomingRuns = computed;
+        }
+        const existingNextMs = parseTimestampToMs(t.nextRunAt, timezone);
+        if (existingNextMs && existingNextMs > nowMs - 30000) {
+          const existingIso = new Date(existingNextMs).toISOString();
+          if (!upcomingRuns.some((u) => Math.abs(Date.parse(u) - existingNextMs) < 90000)) {
+            upcomingRuns.unshift(existingIso);
+            upcomingRuns.sort((a, b) => Date.parse(a) - Date.parse(b));
+          }
+        }
+      }
+
+      const firstNextIso = upcomingRuns[0] || "";
+      const firstNextMs = firstNextIso ? Date.parse(firstNextIso) : null;
+      let nextRunDisplay = t.nextRun;
+      let nextIn = "";
+      if (firstNextMs && Number.isFinite(firstNextMs)) {
+        const dayLbl = formatDayRelativeLabel(firstNextMs, nowMs, timezone);
+        const tp = getTzParts(firstNextMs, timezone);
+        nextRunDisplay = tp ? `${dayLbl} ${tp.clock}` : t.nextRun;
+        nextIn = formatRelativeEta(firstNextMs, nowMs);
+      }
+
+      const lastMs = parseTimestampToMs(t.lastRunAt, timezone);
+      let lastRunDisplay = t.lastRun;
+      if (lastMs && Number.isFinite(lastMs)) {
+        const dayLbl = formatDayRelativeLabel(lastMs, nowMs, timezone);
+        const lp = getTzParts(lastMs, timezone);
+        if (lp && (dayLbl === "今天" || dayLbl === "昨天")) {
+          lastRunDisplay = `${dayLbl} ${lp.clock}`;
+        }
+      }
+
+      return {
+        ...t,
+        lastRun: lastRunDisplay,
+        lastRunAt: lastMs ? new Date(lastMs).toISOString() : t.lastRunAt || "",
+        nextRun: nextRunDisplay,
+        nextRunAt: firstNextIso || t.nextRunAt || "",
+        nextIn,
+        upcomingRuns: upcomingRuns.slice(0, 6),
+        eventDriven,
+        pinned: pinnedSet.has(t.id),
+        sortOrder: orderIndex.has(t.id) ? orderIndex.get(t.id) : 10000 + origIdx,
+        hasHistory,
+        lastSummary: brief || t.lastSummary || "",
+      };
+    });
+
+    enriched.sort((a, b) => {
+      const sev = (x) => (x.status === "error" ? 0 : x.status === "warn" ? 1 : 2);
+      const sd = sev(a) - sev(b);
+      if (sd !== 0) return sd;
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return a.sortOrder - b.sortOrder;
+    });
+
+    // Build chronological Execution Timeline (pastToday -> now -> upcomingToday -> upcomingLater + eventDriven)
+    const timelineTasks = enriched.filter((t) => t.status !== "paused" && t.status !== "completed" && !t.systemNoise);
+    const pastToday = [];
+    const upcomingToday = [];
+    const upcomingLater = [];
+    const eventDrivenList = [];
+
+    for (const t of timelineTasks) {
+      if (t.eventDriven) {
+        eventDrivenList.push({
+          id: `ev-${t.id}`,
+          taskId: t.id,
+          lastRun: t.lastRun,
+          brief: t.lastSummary || t.summary || "",
+        });
+        continue;
+      }
+
+      const lastMs = parseTimestampToMs(t.lastRunAt, timezone);
+      if (lastMs && lastMs <= nowMs + 60000) {
+        const lp = getTzParts(lastMs, timezone);
+        if (lp && nowParts && lp.dateKey === nowParts.dateKey) {
+          pastToday.push({
+            id: `past-${t.id}`,
+            taskId: t.id,
+            atIso: new Date(lastMs).toISOString(),
+            atMs: lastMs,
+            clock: lp.clock,
+            dayLabel: "今天",
+            status: t.status,
+            brief: t.lastSummary || t.summary || "",
+          });
+        }
+      }
+
+      let addedLaterForTask = false;
+      for (let i = 0; i < (t.upcomingRuns || []).length; i += 1) {
+        const iso = t.upcomingRuns[i];
+        const ms = Date.parse(iso);
+        if (!Number.isFinite(ms) || ms <= nowMs) continue;
+        const up = getTzParts(ms, timezone);
+        if (!up || !nowParts) continue;
+        const dayLabel = formatDayRelativeLabel(ms, nowMs, timezone);
+        const eta = formatRelativeEta(ms, nowMs);
+        if (up.dateKey === nowParts.dateKey) {
+          upcomingToday.push({
+            id: `up-today-${t.id}-${i}`,
+            taskId: t.id,
+            atIso: iso,
+            atMs: ms,
+            clock: up.clock,
+            dayLabel: "今天",
+            eta,
+            brief: `${t.cadenceHuman || t.schedule} · ${t.status === "error" ? "上次异常" : "按计划执行"}`,
+          });
+        } else if (!addedLaterForTask) {
+          addedLaterForTask = true;
+          upcomingLater.push({
+            id: `up-later-${t.id}`,
+            taskId: t.id,
+            atIso: iso,
+            atMs: ms,
+            clock: up.clock,
+            dayLabel,
+            eta,
+            brief: `${t.cadenceHuman || t.schedule}${t.status === "error" ? " · 上次异常" : ""}`,
+          });
+        }
+      }
+    }
+
+    pastToday.sort((a, b) => a.atMs - b.atMs);
+    upcomingToday.sort((a, b) => a.atMs - b.atMs);
+    upcomingLater.sort((a, b) => a.atMs - b.atMs);
+
+    if (upcomingToday.length > 0) {
+      upcomingToday[0].isNext = true;
+    } else if (upcomingLater.length > 0) {
+      upcomingLater[0].isNext = true;
+    }
+
+    const timeline = {
+      nowIso: now.toISOString(),
+      nowClock: nowParts?.clock || "",
+      todayLabel: nowParts ? `${nowParts.md} ${nowParts.weekdayZh}` : "",
+      timezone,
+      pastToday: pastToday.map(({ atMs, ...rest }) => rest),
+      upcomingToday: upcomingToday.map(({ atMs, ...rest }) => rest),
+      upcomingLater: upcomingLater.map(({ atMs, ...rest }) => rest),
+      eventDriven: eventDrivenList,
+    };
+
+    const pausedCount = enriched.filter((t) => t.status === "paused").length;
+    const completedCount = enriched.filter((t) => t.status === "completed").length;
+    const summaryParts = [`共 ${enriched.length} 个任务 (${sourcesMeta.filter((s) => s.enabled).length} 个数据源)`];
     if (erroredTasks.length) summaryParts.push(`${erroredTasks.length} 个失败`);
     if (pausedCount) summaryParts.push(`${pausedCount} 个已暂停`);
     if (completedCount) summaryParts.push(`${completedCount} 个已完成`);
@@ -482,7 +714,8 @@ export const schedulesPlugin = {
       issues,
       data: {
         sources: sourcesMeta,
-        items: allItems,
+        items: enriched,
+        timeline,
       },
       checkedAt: new Date().toISOString(),
       durationMs: Date.now() - started,

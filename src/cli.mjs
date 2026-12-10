@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { loadOrCreateAuthKey } from "./auth.mjs";
 import { listReports, loadConfig, loadRoutes, saveConfig, saveReport, saveRoutes } from "./config.mjs";
 import { daemonStatus, installDaemon, uninstallDaemon } from "./daemon.mjs";
+import { recordInboxNotification, syncInboxFeeds } from "./inbox.mjs";
 import { ensureDir, getPaths } from "./paths.mjs";
 import { runCheckup, runScriptChecks } from "./runner.mjs";
 import { createDoctorServer, detectLanIp } from "./server.mjs";
@@ -43,6 +44,9 @@ function printHelp() {
                                                   运行完整综合体检（0-Token 采集 + AI 合并批跑 + 存档与通知）
   host-doctor report list                         查看已存档的历史体检报告
   host-doctor report push                         从 stdin 推入一份标准体检 JSON 存档
+  host-doctor notify --title "..." [--source ...] [--level info|warn|error] [--body "..."]
+                                                  写入统一收件箱，并按降噪策略决定是否转发飞书/Webhook
+  host-doctor inbox sync                          同步已配置的外部任务产出到统一收件箱
   host-doctor proxy ls                            列出已配置的代理与直连路由
   host-doctor proxy add <port> [--name ...] [--mode port|path] [--ttl 120]
   host-doctor proxy rm <id>
@@ -183,6 +187,54 @@ export async function runCli(argv = process.argv.slice(2)) {
       console.log(JSON.stringify({ ok: true, ...saved }));
       return 0;
     }
+  }
+
+  if (cmd === "notify") {
+    const config = loadConfig(paths);
+    let payload = {};
+    if (flags["stdin-json"]) {
+      const raw = fs.readFileSync(0, "utf8").trim();
+      payload = raw ? JSON.parse(raw) : {};
+    }
+    const bodyText =
+      flags.body !== undefined
+        ? String(flags.body)
+        : flags["body-file"]
+          ? fs.readFileSync(String(flags["body-file"]), "utf8")
+          : String(payload.body || "");
+    const title = String(flags.title || payload.title || "").trim();
+    if (!title) {
+      console.error("缺少通知标题：请使用 --title \"...\" 或 --stdin-json");
+      return 1;
+    }
+    const out = await recordInboxNotification({
+      config,
+      paths,
+      source: String(flags.source || payload.source || "cli"),
+      sourceLabel: String(flags["source-label"] || payload.sourceLabel || flags.source || payload.source || "任务通知"),
+      taskId: String(flags["task-id"] || payload.taskId || ""),
+      level: String(flags.level || payload.level || "info"),
+      title,
+      body: bodyText,
+      url: String(flags.url || payload.url || ""),
+      dedupeKey: String(flags["dedupe-key"] || payload.dedupeKey || ""),
+      createdAt: String(flags.time || payload.createdAt || ""),
+      forceForward: Boolean(flags["force-forward"] || payload.forceForward),
+      skipForward: Boolean(flags["skip-forward"] || payload.skipForward),
+    });
+    if (flags.json) {
+      console.log(JSON.stringify({ ok: true, ...out }, null, 2));
+    } else {
+      console.log(`[${out.item.level.toUpperCase()}] ${out.item.title} (${out.forwarded ? "已存档并转发" : "已收口至收件箱"})`);
+    }
+    return 0;
+  }
+
+  if (cmd === "inbox" && sub === "sync") {
+    const config = loadConfig(paths);
+    const out = await syncInboxFeeds({ config, paths });
+    console.log(JSON.stringify({ ok: true, ...out }, null, 2));
+    return 0;
   }
 
   if (cmd === "proxy") {

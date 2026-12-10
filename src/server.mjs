@@ -1,9 +1,23 @@
 import { execFile } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import os from "node:os";
+import path from "node:path";
 import { promisify } from "node:util";
+import {
+  describeAiFixer,
+  executeAiFix,
+  extractConciseSummary,
+  fetchPaseoFixOutcome,
+  normalizeAiFixerConfig,
+  probeLocalAiEnvironment,
+  probePaseoModels,
+  splitShellArgs,
+  testAiFixerChannel,
+  watchPaseoFixSession,
+} from "./ai-fixer.mjs";
 import {
   buildClearCookieHeader,
   buildSetCookieHeader,
@@ -13,20 +27,29 @@ import {
 } from "./auth.mjs";
 import {
   appendAudit,
+  appendFixSession,
+  deleteInboxItem,
   listReports,
   loadConfig,
+  loadFixSessions,
+  loadInbox,
   loadRoutes,
+  markInboxRead,
   readAuditLog,
   readTailLines,
   saveConfig,
   saveRoutes,
+  updateFixSession,
 } from "./config.mjs";
+import { cronToHuman } from "./cron-human.mjs";
+import { dispatchInboxForwarders, recordInboxNotification, syncInboxFeeds } from "./inbox.mjs";
 import { expandHome, getPaths } from "./paths.mjs";
 import { isForkSyncInstalled } from "./plugins/forksync.mjs";
 import { listAllPluginDescriptors } from "./plugins/index.mjs";
 import { archiveService, controlService, listTrash, restoreService } from "./plugins/services.mjs";
 import { createProxyManager, forwardHttpRequest, forwardUpgradeRequest } from "./proxy.mjs";
 import { runCheckup, runScriptChecks } from "./runner.mjs";
+import { readTaskHistory } from "./schedule-history.mjs";
 import { renderConsoleHtml } from "./ui-html.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -145,7 +168,94 @@ export async function createDoctorServer(options = {}) {
   });
 
   const jobs = new Map(); // id -> { id, label, status, startedAt, finishedAt, output, error }
+  const events = new EventEmitter();
+  events.setMaxListeners(50);
+  const sseClients = new Set();
+  const fixWatchers = new Map(); // sessionId -> { stop() }
+  let closed = false;
   let lastSnapshot = null;
+
+  function broadcastEvent(type, payload) {
+    const frame = `event: ${type}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const res of sseClients) {
+      try {
+        res.write(frame);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+    events.emit(type, payload);
+  }
+
+  async function finalizeFixSession(sessionId, patch) {
+    if (closed) return null;
+    fixWatchers.delete(sessionId);
+    const summary = patch.summary || extractConciseSummary(patch.output || patch.message || "");
+    const upd = updateFixSession(
+      sessionId,
+      {
+        ...patch,
+        ...(summary ? { summary } : {}),
+        finishedAt: new Date().toISOString(),
+      },
+      paths
+    );
+    let snapshotRefreshed = false;
+    try {
+      const curConfig = loadConfig(paths);
+      const curRoutes = await refreshRoutes();
+      lastSnapshot = await runScriptChecks({ config: curConfig, routes: curRoutes, paths });
+      snapshotRefreshed = true;
+    } catch {}
+    broadcastEvent("fix", {
+      session: upd.session,
+      fixSessions: upd.fixSessions,
+      snapshotRefreshed,
+    });
+    return upd.session;
+  }
+
+  function attachPaseoWatcher(sessionId) {
+    if (closed || !sessionId || fixWatchers.has(sessionId) || options.watchFixSessions === false) return;
+    const handle = watchPaseoFixSession({
+      sessionId,
+      timeoutSec: 1800,
+      onComplete: async (outcome) => {
+        await finalizeFixSession(sessionId, {
+          status: outcome.status || "done",
+          summary: outcome.summary || "",
+          message: outcome.message || outcome.summary || "排查已完成",
+          output: outcome.output || "",
+        });
+      },
+    });
+    fixWatchers.set(sessionId, handle);
+  }
+
+  async function reconcileRunningPaseoSessions() {
+    if (closed || options.watchFixSessions === false) return;
+    const sessions = loadFixSessions(20, paths);
+    const pending = sessions.filter(
+      (s) => s && s.id && s.status === "running" && (s.mode === "paseo" || String(s.url || "").startsWith("paseo://"))
+    );
+    for (const s of pending) {
+      if (closed) return;
+      try {
+        const outcome = await fetchPaseoFixOutcome(s.id);
+        if (!outcome) continue;
+        if (outcome.status === "running") {
+          attachPaseoWatcher(s.id);
+        } else {
+          await finalizeFixSession(s.id, {
+            status: outcome.status,
+            summary: outcome.summary || "",
+            message: outcome.message || outcome.summary || "排查已完成",
+            output: outcome.output || "",
+          });
+        }
+      } catch {}
+    }
+  }
 
   let routes = await buildEffectiveRoutes({ config, paths });
   const proxyManager = createProxyManager({
@@ -207,11 +317,13 @@ export async function createDoctorServer(options = {}) {
         job.status = "done";
         job.result = res;
         job.finishedAt = new Date().toISOString();
+        broadcastEvent("job", { job });
       })
       .catch((err) => {
         job.status = "failed";
         job.error = err.message;
         job.finishedAt = new Date().toISOString();
+        broadcastEvent("job", { job });
       });
     return job;
   }
@@ -288,6 +400,27 @@ export async function createDoctorServer(options = {}) {
 
     // 6. REST API
     try {
+      if (method === "GET" && pathname === "/api/events") {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+        });
+        res.write("event: ready\ndata: {}\n\n");
+        sseClients.add(res);
+        const keepalive = setInterval(() => {
+          try {
+            res.write(": ping\n\n");
+          } catch {}
+        }, 25000);
+        req.on("close", () => {
+          clearInterval(keepalive);
+          sseClients.delete(res);
+        });
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/overview") {
         config = loadConfig(paths);
         await refreshRoutes();
@@ -296,6 +429,10 @@ export async function createDoctorServer(options = {}) {
           lastSnapshot = await runScriptChecks({ config, routes, paths });
         }
         const pub = buildPublicBaseUrl(config, bindHost, port, useTls);
+        const inboxItems = loadInbox(60, paths);
+        const aiFixerNorm = normalizeAiFixerConfig(config);
+        const aiFixerMeta = describeAiFixer(aiFixerNorm);
+        const aiRunnerCmd = Array.isArray(config.aiRunner?.command) ? config.aiRunner.command : [];
         return sendJson(res, 200, {
           ok: true,
           host: {
@@ -305,14 +442,352 @@ export async function createDoctorServer(options = {}) {
             publicHost: pub.host,
             origin: pub.origin,
             authEnabled: authGuard.enabled,
-            aiConfigured: Array.isArray(config.aiRunner?.command) && config.aiRunner.command.length > 0,
+            aiConfigured: aiRunnerCmd.length > 0,
+            aiRunnerSummary: aiRunnerCmd.length > 0 ? path.basename(aiRunnerCmd[0]) : "未配置",
+            aiFixerConfigured: aiFixerMeta.configured,
+            aiFixerMode: aiFixerNorm.mode,
+            aiFixerShortTag: aiFixerMeta.shortTag,
+            aiFixerLabel: aiFixerMeta.summary,
+            inboxForwardPolicy: String(config.inbox?.forwardPolicy || "warn-and-error"),
+            inboxForwarders: (config.inbox?.forwarders || [])
+              .filter((f) => f && f.enabled !== false)
+              .map((f) => ({ name: String(f.name || f.type || "forwarder"), type: String(f.type || "command") })),
+            inboxHasSync: Array.isArray(config.inbox?.syncCommands) && config.inbox.syncCommands.length > 0,
             notifierCount: (config.notifiers || []).filter((n) => n.enabled !== false).length,
+            checkupSchedule: cronToHuman(config.checkup?.schedule || "10 9 * * *"),
+            checkupTimezone: String(config.checkup?.timezone || "Asia/Shanghai"),
+            configFile: paths.configFile,
           },
           snapshot: lastSnapshot,
           routes: enrichRoutes(routes),
           reports: listReports(paths).slice(0, 15),
+          fixSessions: loadFixSessions(20, paths),
+          inbox: inboxItems,
+          unreadInboxCount: inboxItems.filter((x) => !x.read).length,
+          schedulesMeta: {
+            pinned: config.schedules?.pinned || [],
+            order: config.schedules?.order || [],
+          },
           audit: readAuditLog(20, paths),
           jobs: Array.from(jobs.values()).reverse().slice(0, 10),
+        });
+      }
+
+      if (method === "GET" && pathname === "/api/settings") {
+        const cur = loadConfig(paths);
+        const aiFixer = normalizeAiFixerConfig(cur);
+        const aiRunnerCmd = Array.isArray(cur.aiRunner?.command) ? cur.aiRunner.command : [];
+        return sendJson(res, 200, {
+          ok: true,
+          aiFixer,
+          aiFixerMeta: describeAiFixer(aiFixer),
+          inbox: {
+            forwardPolicy: String(cur.inbox?.forwardPolicy || "warn-and-error"),
+            forwarders: (cur.inbox?.forwarders || []).map((f) => ({
+              name: String(f.name || f.type || "forwarder"),
+              type: String(f.type || "command"),
+              enabled: f.enabled !== false,
+            })),
+          },
+          checkup: {
+            schedule: String(cur.checkup?.schedule || "10 9 * * *"),
+            scheduleHuman: cronToHuman(cur.checkup?.schedule || "10 9 * * *"),
+            timezone: String(cur.checkup?.timezone || "Asia/Shanghai"),
+            aiRunnerSummary: aiRunnerCmd.length > 0 ? path.basename(aiRunnerCmd[0]) : "未配置",
+          },
+          configFile: paths.configFile,
+        });
+      }
+
+      if (method === "POST" && pathname === "/api/settings") {
+        const body = await parseJsonBody(req);
+        const cur = loadConfig(paths);
+        if (body.aiFixer && typeof body.aiFixer === "object") {
+          const prev = normalizeAiFixerConfig(cur);
+          const nextFixer = normalizeAiFixerConfig({
+            ...cur,
+            aiFixer: {
+              ...prev,
+              ...body.aiFixer,
+              paseo: { ...prev.paseo, ...(body.aiFixer.paseo || {}) },
+              cli: { ...prev.cli, ...(body.aiFixer.cli || {}) },
+              custom: { ...prev.custom, ...(body.aiFixer.custom || {}) },
+              copy: { ...prev.copy, ...(body.aiFixer.copy || {}) },
+            },
+          });
+          // Keep legacy command synced when mode === "custom"
+          if (nextFixer.mode === "custom") {
+            nextFixer.command = splitShellArgs(nextFixer.custom.command);
+          }
+          cur.aiFixer = nextFixer;
+        }
+        if (body.inbox && typeof body.inbox === "object" && body.inbox.forwardPolicy) {
+          const pol = String(body.inbox.forwardPolicy);
+          if (["warn-and-error", "error-only", "none", "all"].includes(pol)) {
+            cur.inbox.forwardPolicy = pol;
+          }
+        }
+        saveConfig(cur, paths);
+        config = cur;
+        const norm = normalizeAiFixerConfig(cur);
+        const meta = describeAiFixer(norm);
+        appendAudit(
+          { actor: "web", action: "update-settings", aiFixerMode: norm.mode, forwardPolicy: cur.inbox.forwardPolicy },
+          paths
+        );
+        return sendJson(res, 200, {
+          ok: true,
+          aiFixer: norm,
+          aiFixerMeta: meta,
+          forwardPolicy: cur.inbox.forwardPolicy,
+        });
+      }
+
+      if (method === "GET" && pathname === "/api/settings/probe") {
+        const cur = loadConfig(paths);
+        const probe = await probeLocalAiEnvironment({ config: cur });
+        return sendJson(res, 200, { ok: true, probe });
+      }
+
+      if (method === "GET" && pathname === "/api/settings/paseo-models") {
+        const provider = String(url.searchParams.get("provider") || "").trim();
+        const models = await probePaseoModels(provider);
+        return sendJson(res, 200, { ok: true, provider, models });
+      }
+
+      if (method === "POST" && pathname === "/api/settings/test") {
+        const body = await parseJsonBody(req);
+        const cur = loadConfig(paths);
+        const resTest = await testAiFixerChannel({ draft: body.aiFixer, config: cur });
+        return sendJson(res, 200, resTest);
+      }
+
+      if (method === "POST" && pathname === "/api/inbox/test-forward") {
+        const cur = loadConfig(paths);
+        const forwarders = (cur.inbox?.forwarders || []).filter((f) => f && f.enabled !== false);
+        if (forwarders.length === 0) {
+          return sendJson(res, 400, { ok: false, error: "尚未配置可用的通知转发通道（inbox.forwarders）" });
+        }
+        const results = await dispatchInboxForwarders({
+          forwarders,
+          item: {
+            id: `test-${Date.now()}`,
+            source: "host-doctor",
+            sourceLabel: "host-doctor 设置测试",
+            level: "warn",
+            title: `${cur.hostName} 通知转发连通性测试`,
+            body: "这是一条来自 host-doctor 设置页的测试通知，说明当前外部通知转发通道工作正常。",
+            createdAt: new Date().toISOString(),
+          },
+        });
+        const anyOk = results.some((r) => r.ok);
+        return sendJson(res, anyOk ? 200 : 500, { ok: anyOk, results });
+      }
+
+      if (method === "GET" && pathname === "/api/schedules/history") {
+        const taskId = String(url.searchParams.get("id") || "").trim();
+        const limit = Math.min(50, Math.max(1, Number(url.searchParams.get("limit") || 20)));
+        if (!taskId) return sendJson(res, 400, { ok: false, error: "missing task id" });
+        const curConfig = loadConfig(paths);
+        if (!lastSnapshot) {
+          lastSnapshot = await runScriptChecks({ config: curConfig, routes, paths });
+        }
+        const schedItems = lastSnapshot.plugins.find((p) => p.pluginId === "schedules")?.data?.items || [];
+        const task = schedItems.find((t) => t.id === taskId) || { id: taskId, name: taskId, source: taskId.split("-")[0] };
+        const items = await readTaskHistory({ task, config: curConfig, paths, limit });
+        return sendJson(res, 200, { ok: true, id: taskId, name: task.name, items });
+      }
+
+      if (method === "POST" && pathname === "/api/schedules/order") {
+        const body = await parseJsonBody(req);
+        const cur = loadConfig(paths);
+        if (Array.isArray(body.pinned)) {
+          cur.schedules.pinned = body.pinned.map((x) => String(x)).filter(Boolean);
+        }
+        if (Array.isArray(body.order)) {
+          cur.schedules.order = body.order.map((x) => String(x)).filter(Boolean);
+        }
+        saveConfig(cur, paths);
+        appendAudit({ actor: "web", action: "update-schedule-order", pinned: cur.schedules.pinned.length, order: cur.schedules.order.length }, paths);
+        lastSnapshot = await runScriptChecks({ config: cur, routes, paths });
+        return sendJson(res, 200, { ok: true, pinned: cur.schedules.pinned, order: cur.schedules.order });
+      }
+
+      if (method === "POST" && pathname === "/api/inbox") {
+        const body = await parseJsonBody(req);
+        const curConfig = loadConfig(paths);
+        const resNotif = await recordInboxNotification({
+          config: curConfig,
+          paths,
+          source: String(body.source || "external"),
+          sourceLabel: String(body.sourceLabel || body.source || "外部通知"),
+          taskId: String(body.taskId || ""),
+          level: String(body.level || "info"),
+          title: String(body.title || ""),
+          body: String(body.body || ""),
+          url: String(body.url || ""),
+          dedupeKey: String(body.dedupeKey || ""),
+          createdAt: String(body.createdAt || ""),
+          forceForward: Boolean(body.forceForward),
+          skipForward: Boolean(body.skipForward),
+        });
+        return sendJson(res, 200, { ok: true, ...resNotif });
+      }
+
+      if (method === "POST" && pathname === "/api/inbox/read") {
+        const body = await parseJsonBody(req);
+        const items = markInboxRead({ id: String(body.id || ""), all: Boolean(body.all) }, paths);
+        return sendJson(res, 200, { ok: true, inbox: items.slice(0, 60), unreadInboxCount: items.filter((x) => !x.read).length });
+      }
+
+      if (method === "POST" && pathname === "/api/inbox/delete") {
+        const body = await parseJsonBody(req);
+        const items = deleteInboxItem({ id: String(body.id || ""), clearRead: Boolean(body.clearRead) }, paths);
+        return sendJson(res, 200, { ok: true, inbox: items.slice(0, 60), unreadInboxCount: items.filter((x) => !x.read).length });
+      }
+
+      if (method === "POST" && pathname === "/api/inbox/sync") {
+        const curConfig = loadConfig(paths);
+        const syncRes = await syncInboxFeeds({ config: curConfig, paths });
+        const items = loadInbox(60, paths);
+        return sendJson(res, 200, {
+          ok: true,
+          ...syncRes,
+          inbox: items,
+          unreadInboxCount: items.filter((x) => !x.read).length,
+        });
+      }
+
+      if (method === "POST" && pathname === "/api/ai/fix") {
+        const body = await parseJsonBody(req);
+        const curConfig = loadConfig(paths);
+        const title = String(body.title || "host-doctor 问题排查").trim().slice(0, 120);
+        const prompt = String(body.prompt || "").trim();
+        const itemKey = String(body.itemKey || "").trim();
+        const target = String(body.target || "").trim();
+        if (!prompt) return sendJson(res, 400, { ok: false, error: "缺少排查说明" });
+
+        const pub = buildPublicBaseUrl(curConfig, bindHost, port, useTls);
+        const norm = normalizeAiFixerConfig(curConfig);
+        const meta = describeAiFixer(norm);
+
+        // Local CLI runs asynchronously so the UI never blocks; completion triggers re-check + SSE push.
+        if (norm.mode === "cli") {
+          const sessionId = `cli-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+          const initialSession = {
+            id: sessionId,
+            itemKey,
+            title,
+            url: "",
+            mode: "cli",
+            channel: meta.summary,
+            status: "running",
+            summary: `正在通过 ${meta.summary} 后台排查…`,
+            message: `正在通过 ${meta.summary} 后台排查…`,
+            output: "",
+            createdAt: new Date().toISOString(),
+          };
+          appendFixSession(initialSession, paths);
+          appendAudit({ actor: "web", action: "ai-fix", mode: "cli", target: title, sessionId }, paths);
+
+          executeAiFix({ config: curConfig, title, prompt, target, publicHost: pub.host, paths })
+            .then((resExec) =>
+              finalizeFixSession(sessionId, {
+                status: "done",
+                summary: resExec.summary || extractConciseSummary(resExec.output || resExec.message) || "排查完成",
+                message: resExec.message || "排查完成",
+                output: resExec.output || "",
+              })
+            )
+            .catch((err) =>
+              finalizeFixSession(sessionId, {
+                status: "failed",
+                summary: extractConciseSummary(err.message) || "排查执行失败",
+                message: err.message || "排查执行失败",
+                output: err.message || "",
+              })
+            );
+
+          return sendJson(res, 200, { ok: true, session: initialSession, fixSessions: loadFixSessions(20, paths) });
+        }
+
+        const result = await executeAiFix({
+          config: curConfig,
+          title,
+          prompt,
+          target,
+          publicHost: pub.host,
+          paths,
+        });
+        const isPaseoSession = norm.mode === "paseo" || String(result.url || "").startsWith("paseo://");
+        const session = {
+          id: result.sessionId || `fix-${Date.now()}`,
+          itemKey,
+          title: result.title || title,
+          url: result.url || "",
+          mode: isPaseoSession ? "paseo" : result.mode || norm.mode,
+          channel: result.channel || meta.summary,
+          status: result.status || "started",
+          summary:
+            result.summary ||
+            (isPaseoSession ? "排查进行中，完成后将自动汇总结果并刷新状态…" : extractConciseSummary(result.output || result.message)),
+          message: result.message || "",
+          output: result.output || "",
+          createdAt: new Date().toISOString(),
+        };
+        if (norm.mode !== "copy") {
+          appendFixSession(session, paths);
+        }
+        appendAudit(
+          { actor: "web", action: "ai-fix", mode: norm.mode, target: title, sessionId: session.id, url: session.url || undefined },
+          paths
+        );
+
+        let snapshotRefreshed = false;
+        if (isPaseoSession && session.status === "running") {
+          attachPaseoWatcher(session.id);
+        } else if (norm.mode === "custom" && session.status === "done") {
+          try {
+            const curRoutes = await refreshRoutes();
+            lastSnapshot = await runScriptChecks({ config: curConfig, routes: curRoutes, paths });
+            snapshotRefreshed = true;
+          } catch {}
+        }
+
+        return sendJson(res, 200, {
+          ok: true,
+          session,
+          fixSessions: loadFixSessions(20, paths),
+          snapshotRefreshed,
+        });
+      }
+
+      if (method === "POST" && pathname === "/api/ai/fix/sync") {
+        const body = await parseJsonBody(req);
+        const sessionId = String(body.id || "").trim();
+        if (!sessionId) return sendJson(res, 400, { ok: false, error: "missing session id" });
+        const outcome = await fetchPaseoFixOutcome(sessionId);
+        if (!outcome) return sendJson(res, 404, { ok: false, error: "未获取到该 Paseo 会话的状态或日志" });
+        if (outcome.status === "running") {
+          const upd = updateFixSession(
+            sessionId,
+            { status: "running", summary: outcome.summary || "排查进行中…", output: outcome.output || "" },
+            paths
+          );
+          attachPaseoWatcher(sessionId);
+          return sendJson(res, 200, { ok: true, session: upd.session, fixSessions: upd.fixSessions, snapshotRefreshed: false });
+        }
+        const session = await finalizeFixSession(sessionId, {
+          status: outcome.status,
+          summary: outcome.summary || "",
+          message: outcome.message || outcome.summary || "排查已完成",
+          output: outcome.output || "",
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          session,
+          fixSessions: loadFixSessions(20, paths),
+          snapshotRefreshed: true,
         });
       }
 
@@ -504,12 +979,21 @@ export async function createDoctorServer(options = {}) {
         } else if (kind === "file" && fileParam) {
           content = readTailLines(expandHome(fileParam), 200) || `未找到日志文件: ${fileParam}`;
         } else if (kind === "unit" && fileParam && process.platform === "linux") {
+          const parts = [];
           try {
-            const { stdout } = await execFileAsync("systemctl", ["--user", "status", fileParam, "--no-pager", "-n", "40"], { timeout: 6000 });
-            content = stdout;
+            const { stdout } = await execFileAsync("systemctl", ["--user", "status", fileParam, "--no-pager", "-n", "25"], { timeout: 6000 });
+            if (stdout.trim()) parts.push(stdout.trim());
           } catch (err) {
-            content = String(err.stdout || err.stderr || err.message);
+            const raw = String(err.stdout || err.stderr || err.message || "").trim();
+            if (raw) parts.push(raw);
           }
+          try {
+            const { stdout } = await execFileAsync("journalctl", ["--user", "-u", fileParam, "-n", "40", "--no-pager"], { timeout: 6000 });
+            if (stdout.trim() && !stdout.includes("-- No entries --")) {
+              parts.push("=== 最近日志 (journalctl) ===\n" + stdout.trim());
+            }
+          } catch {}
+          content = parts.join("\n\n") || `未找到单元 ${fileParam} 的状态或日志。`;
         }
         return sendJson(res, 200, { ok: true, content });
       }
@@ -594,6 +1078,7 @@ export async function createDoctorServer(options = {}) {
     const addr = server.address();
     const actualPort = typeof addr === "object" && addr ? addr.port : port;
     const pub = buildPublicBaseUrl(config, bindHost, actualPort, useTls);
+    void reconcileRunningPaseoSessions();
     return {
       bindHost,
       port: actualPort,
@@ -604,6 +1089,19 @@ export async function createDoctorServer(options = {}) {
   }
 
   async function close() {
+    closed = true;
+    for (const w of fixWatchers.values()) {
+      try {
+        w.stop();
+      } catch {}
+    }
+    fixWatchers.clear();
+    for (const res of sseClients) {
+      try {
+        res.end();
+      } catch {}
+    }
+    sseClients.clear();
     proxyManager.closeAll();
     await new Promise((resolve) => server.close(() => resolve()));
   }

@@ -16,6 +16,9 @@ host-doctor login-url                      # Print one-click sign-in URL (/?k=<k
 host-doctor check [--json]                 # Run all 0-token script plugins immediately
 host-doctor run-checkup [--notify]         # Run 0-token checks + batched single-session AI checks + archive report
 host-doctor report list                    # List archived reports
+host-doctor notify --title "..." [--level info|warn|error] [--source ...] [--body "..."]
+                                           # Archive notification to Inbox and forward per inbox.forwardPolicy
+host-doctor inbox sync                     # Pull external automation outputs configured in inbox.syncCommands
 host-doctor proxy add <port> --ttl 120     # Expose a local loopback port with auto-expiry
 host-doctor daemon install                 # Install & start systemd --user (Linux) or launchd (macOS)
 ```
@@ -63,6 +66,7 @@ check:
 
 - `preCollect` runs with 0 tokens first; if `skipIfUnchanged: true` and stdout SHA-256 matches the last successful run, the AI step is skipped and previous findings are reused.
 - `aiRunner.command` in `~/.config/host-doctor/config.yaml` is tool-agnostic: it receives the assembled prompt on `stdin` and via `$HOST_DOCTOR_PROMPT_FILE`, and should write JSON to `$HOST_DOCTOR_OUTPUT_FILE` (or `stdout`).
+- `aiFixer.command` (optional) powers one-click AI troubleshooting in the Web UI (`POST /api/ai/fix`). It receives the issue prompt on `stdin` and `$HOST_DOCTOR_PROMPT_FILE` (plus `$HOST_DOCTOR_FIX_TITLE` and `$HOST_DOCTOR_FIX_TARGET`), and should output JSON `{ "sessionId", "url", "title", "status", "message" }` to `$HOST_DOCTOR_OUTPUT_FILE` or `stdout`. When unconfigured, the UI falls back to copying the prompt.
 
 ## Adding an external schedule source (`~/.config/host-doctor/config.yaml`)
 

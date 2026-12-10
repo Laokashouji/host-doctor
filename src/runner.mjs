@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { appendAudit, listReports, saveReport } from "./config.mjs";
+import { recordInboxNotification } from "./inbox.mjs";
 import { ensureDir, getPaths, writeFileAtomic } from "./paths.mjs";
 import { listAllPluginDescriptors, runCustomScriptPlugin } from "./plugins/index.mjs";
 
@@ -255,7 +256,7 @@ export function buildBatchedAiPrompt({ hostName, snapshot, aiTasks }) {
 ## 严格边界
 - 全程只读：禁止修改配置、重启服务、删除文件、Git 提交或推送。
 - 脱敏要求：严禁输出完整邮箱域名（账号仅保留 @ 前缀），严禁泄露任何 Token、密钥或密码。
-- 只报问题、不赘述正常项：没有异常或建议时对应数组留空 []。
+- 只报问题、不赘述正常项：没有异常或建议时对应数组留空 []；不要在 issues 里重复复述上方 0-Token 事实中已经列出的异常，只补充 AI 语义检查新发现的问题。
 
 ## 已通过 0-Token 脚本采集到的本机客观事实
 \`\`\`json
@@ -346,10 +347,127 @@ async function invokeAiRunner({ aiRunner, prompt, paths }) {
   }
 }
 
+export function deduplicateIssues(issues) {
+  const out = [];
+  const seenExact = new Set();
+  const seenSubject = new Set();
+  for (const iss of issues || []) {
+    if (!iss || !iss.title) continue;
+    const cat = String(iss.category || "").trim().toLowerCase();
+    const title = String(iss.title || "").trim();
+    const exactKey = `${cat}|${title.toLowerCase().replace(/\s+/g, " ")}`;
+    if (seenExact.has(exactKey)) continue;
+
+    // 同一分类下，若标题含相同主体标识（如 "agy-cli（user）"），避免 0-Token 与 AI 重复报两条
+    const subjectMatch = title.match(/^([A-Za-z0-9._-]+(?:[（(][^）)]+[）)])?)/);
+    const subjectKey = subjectMatch && subjectMatch[1].length >= 4 ? `${cat}|${subjectMatch[1].toLowerCase()}` : "";
+    if (subjectKey && seenSubject.has(subjectKey)) continue;
+
+    seenExact.add(exactKey);
+    if (subjectKey) seenSubject.add(subjectKey);
+    out.push(iss);
+  }
+  return out;
+}
+
+export async function dispatchAiFix({ aiFixer, title = "", prompt = "", target = "", paths = getPaths() }) {
+  const cmd = Array.isArray(aiFixer?.command) ? aiFixer.command : [];
+  if (cmd.length === 0) {
+    throw new Error("未配置 aiFixer.command，无法自动拉起 AI 会话");
+  }
+  const cleanPrompt = String(prompt || "").trim();
+  if (!cleanPrompt) {
+    throw new Error("缺少排查说明（prompt）");
+  }
+
+  ensureDir(paths.stateDir);
+  const runId = `${Date.now()}-${process.pid}-${Math.random().toString(16).slice(2, 6)}`;
+  const promptFile = path.join(os.tmpdir(), `host-doctor-fix-prompt-${runId}.md`);
+  const outputFile = path.join(os.tmpdir(), `host-doctor-fix-output-${runId}.json`);
+  fs.writeFileSync(promptFile, cleanPrompt, "utf8");
+
+  try {
+    const env = {
+      ...process.env,
+      NODE_NO_WARNINGS: "1",
+      ...(aiFixer.env || {}),
+      HOST_DOCTOR_PROMPT_FILE: promptFile,
+      HOST_DOCTOR_OUTPUT_FILE: outputFile,
+      HOST_DOCTOR_FIX_TITLE: String(title || "host-doctor 问题排查"),
+      HOST_DOCTOR_FIX_TARGET: String(target || ""),
+    };
+
+    const stdout = await new Promise((resolve, reject) => {
+      const child = spawn(cmd[0], cmd.slice(1), { env, stdio: ["pipe", "pipe", "pipe"] });
+      let out = "";
+      let err = "";
+      const timeoutMs = (Number(aiFixer.timeoutSec) || 60) * 1000;
+      const timer = setTimeout(() => {
+        try {
+          child.kill("SIGTERM");
+        } catch {}
+        reject(new Error(`AI 派发超时（${Math.round(timeoutMs / 1000)}s）`));
+      }, timeoutMs);
+
+      child.stdout.on("data", (d) => {
+        out += d.toString("utf8");
+      });
+      child.stderr.on("data", (d) => {
+        err += d.toString("utf8");
+      });
+      child.on("error", (e) => {
+        clearTimeout(timer);
+        reject(e);
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        if (code !== 0) {
+          reject(new Error(`AI 派发命令退出码 ${code}: ${(err || out).trim().slice(0, 300)}`));
+          return;
+        }
+        resolve(out);
+      });
+      child.stdin.write(cleanPrompt);
+      child.stdin.end();
+    });
+
+    const rawResult =
+      fs.existsSync(outputFile) && fs.statSync(outputFile).size > 0
+        ? fs.readFileSync(outputFile, "utf8")
+        : stdout;
+
+    let parsed = null;
+    try {
+      parsed = extractJsonObject(rawResult);
+    } catch {
+      parsed = { message: String(rawResult || "").trim() };
+    }
+
+    return {
+      sessionId: String(parsed.sessionId || parsed.agentId || parsed.id || ""),
+      url: String(parsed.url || ""),
+      title: String(parsed.title || title || "AI 排查任务"),
+      status: String(parsed.status || "started"),
+      message: String(parsed.message || parsed.summary || ""),
+    };
+  } finally {
+    try {
+      fs.unlinkSync(promptFile);
+    } catch {}
+    try {
+      fs.unlinkSync(outputFile);
+    } catch {}
+  }
+}
+
 export async function dispatchNotifiers({ notifiers, report }) {
   const results = [];
   for (const n of notifiers || []) {
     if (!n || n.enabled === false) continue;
+    if (n.onlyOnIssue && report?.status === "ok") {
+      results.push({ name: n.name || n.url || n.command?.[0] || "notifier", ok: true, skipped: true, reason: "status_ok" });
+      continue;
+    }
     if (n.type === "command" && Array.isArray(n.command) && n.command.length > 0) {
       try {
         const res = await new Promise((resolve, reject) => {
@@ -484,7 +602,7 @@ export async function runCheckup({
     }
   }
 
-  const allIssues = [...snapshot.issues, ...aiIssues];
+  const allIssues = deduplicateIssues([...snapshot.issues, ...aiIssues]);
   const status = allIssues.some((i) => i.severity === "error")
     ? "error"
     : allIssues.length > 0 || suggestions.length > 0
@@ -531,6 +649,29 @@ export async function runCheckup({
   }
 
   const saved = saveReport(report, paths);
+
+  // Always archive checkup result into host-doctor Inbox (no duplicate external forwarding)
+  try {
+    const bodyLines = [
+      ...(report.issues || []).map((i) => `· [${i.severity}] ${i.title}${i.detail ? `：${i.detail}` : ""}`),
+      ...(report.aiFindings || [])
+        .filter((f) => f.status !== "ok")
+        .map((f) => `· [AI] ${f.plugin || f.pluginId}：${f.text}`),
+      ...(report.suggestions || []).map((s) => `· 建议：${s}`),
+    ];
+    await recordInboxNotification({
+      config,
+      paths,
+      source: "checkup",
+      sourceLabel: "每日综合体检",
+      taskId: "systemd-host-doctor-checkup.timer",
+      level: report.status === "error" ? "error" : report.status === "warn" ? "warn" : "info",
+      title: `${report.date} 体检：${report.headline}`,
+      body: bodyLines.join("\n") || "全部检查项均正常。",
+      dedupeKey: `checkup:${saved.id}:${report.time || ""}`,
+      skipForward: true,
+    });
+  } catch {}
   appendAudit(
     {
       actor: notify ? "timer" : "manual",
